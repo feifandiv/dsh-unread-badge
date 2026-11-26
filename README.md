@@ -8,6 +8,11 @@ Adds the two things DeepSeek Harness does not answer on its own: **what is unrea
 
 > Pure renderer-side patch: no Host route, no disk writes, no new data source. Every fact comes from the host's own `sessionStatus` / `sessions.list` / `workspaces.list`.
 
+![Unread badge and task overview: Dock count, sidebar task row, workspace dots, collapsed-edge handle](https://raw.githubusercontent.com/feifandiv/dsh-unread-badge/main/docs/preview.png)
+
+> The picture is an **illustrative mock-up with made-up data**; no real workspace or session appears.
+
+
 > **Scope — a restrained patch.** It does these few things and does not touch the DSH core: it only takes official extension seats (`sidebar.footer.action`, `settings.general.item`, `shell.overlay`) and never replaces layout, changes kernel behaviour or touches another plugin's data. Upgrading DSH normally needs no change here; disable or remove the plugin and the official UI is back.
 
 ## What it does

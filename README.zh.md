@@ -9,6 +9,11 @@
 
 > 纯渲染层方案：不需要 Host 路由、不落盘、不新增数据源，所有事实都来自宿主自己的 `sessionStatus` / `sessions.list` / `workspaces.list`。
 
+![未读角标与任务总览示意：Dock 数字角标、侧栏底部任务行、工作区彩色点、折叠时的悬浮把手](https://raw.githubusercontent.com/feifandiv/dsh-unread-badge/main/docs/preview.png)
+
+> 图为**示意界面（虚拟数据）**，不含任何真实工作区或会话。
+
+
 > **定位｜克制的小功能补丁。** 只做这几件事，不改 DSH 主体：只占用官方预留的扩展席位（`sidebar.footer.action`、`settings.general.item`），不替换布局、不改内核行为、不碰其他插件的数据。升级 DSH 一般无需跟着改；关掉或卸载即回到官方状态。
 
 ## 它做什么
