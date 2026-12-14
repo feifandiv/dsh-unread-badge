@@ -4,7 +4,7 @@
 
 English · [中文](./README.zh.md)
 
-Adds the two things DeepSeek Harness does not answer on its own: **what is unread** and **where the work is**. A **Dock number badge**, a **task overview at the sidebar foot** (running / blocked / done, click through to the session), a **coloured dot on every Workspace row**, a **floating handle on the left edge while the sidebar is collapsed**, and **the last three sessions you visited**.
+Adds the two things DeepSeek Harness does not answer on its own: **what is unread** and **where the work is**. A **Dock number badge**, a **task overview at the sidebar foot** (running / blocked / done, click through to the session), a **coloured dot on every Workspace row**, a **floating handle on the left edge while the sidebar is collapsed**, and **the last six sessions you visited**.
 
 > Pure renderer-side patch: no Host route, no disk writes, no new data source. Every fact comes from the host's own `sessionStatus` / `sessions.list` / `workspaces.list`.
 
@@ -22,7 +22,7 @@ Adds the two things DeepSeek Harness does not answer on its own: **what is unrea
 | The red number on the app icon = unread tasks | `navigator.setAppBadge(n)`: a finished reply you have not opened, or a run that errored, counts as one unread; all cleared once opened |
 | A task overview at the sidebar foot | A persistent row in the `sidebar.footer.action` seat: `2 running · 1 blocked · 3 done`; open it for groups (blocked / failed / running / done) and click any row to jump to that session |
 | A floating handle while the sidebar is collapsed | A small edge handle in the `shell.overlay` seat (only while the sidebar is collapsed): click for the same task panel, drag it up or down, position remembered locally |
-| The last three sessions you visited | Automatically remembers the three sessions you actually opened (from the sidebar, from history, or from anywhere else) in `localStorage`; survives reloads; hide one or clear all |
+| The last six sessions you visited | Automatically remembers the six sessions you actually opened (from the sidebar, from history, or from anywhere else) in `localStorage`; survives reloads; opening an entry removes it, and one or all can be removed manually |
 | A dot on collapsed workspaces | A 7 px dot inserted at the right edge of every `data-row-key="workspace:<id>"` row, coloured by the group's status |
 | Sound | Not reimplemented: it coexists with `dsh-notify-me` / `dsh-plugin-notify-sounds` and stays **silent**, so you never get a double chime |
 
@@ -31,10 +31,12 @@ Colour priority (one row shows only the highest-priority dot):
 | Colour | Meaning |
 | --- | --- |
 | 🔴 Red | A session in the group **failed** (`api-session/error`) |
-| 🟢 Green | The group has a **finished but unopened** reply |
+| 🟢 Green | The group has a reply that **finished and has not been opened since** |
 | 🔵 Blue (breathing) | A session in the group is **running** (can be turned off in Settings) |
 
 "Already seen" reuses the host's own verdict: the session is showing in the main view (`retainedBy.mainView > 0`) or the host cleared `completionUnread`. Failures have no native unread slot, so the plugin tracks them itself and clears on open; starting a new run in the same session also clears the previous failure mark.
+
+The host clears `completionUnread` for the session the main view is showing, so a run that finishes *while you are watching it* would otherwise lose its Done state and fall straight into history. The plugin therefore keeps its own "just finished" record (when a session goes from running/blocked to idle without an error), stores it in `localStorage` (`dsh-unread-badge:finished`, pruned after 7 days) and feeds it **only to the Done group** — the Dock badge still counts only unread + failed. The record is cleared on the next visit (a `retainedBy.mainView > 0` transition, so a session you are watching finish stays in Done until you leave and come back), when it starts a new run, when it errors, or when it is removed/archived.
 
 Subagent sessions are ignored by default — they are steps of the turn you started, not tasks of yours. Archived sessions are ignored too.
 
@@ -66,12 +68,12 @@ Tasks
 | **Blocked** | `pendingInteraction`: approval / plan review / question all count | Amber |
 | **Failed** | The run errored (`api-session/error`); cleared when opened | Red |
 | **Running** | Running and not waiting for you | Blue (breathing) |
-| **Done** | Finished but **never opened** (`completionUnread`); disappears on open | Green |
-| **Recent** | The last three sessions you actually visited; only those not already in the four groups above | Neutral hollow ring |
+| **Done** | Finished and **not opened since** (`completionUnread`, or the plugin's own "just finished" record); moves to Recent after you open it | Green |
+| **Recent** | The last six sessions you actually visited; only those not already in the four groups above | Neutral hollow ring |
 
 - Click any row → `uiWorkspace.openSession(id)` opens that session and the popover closes; click outside or press `Esc` to close.
 - Each row shows: status dot, session title (ellipsised), blocked reason and workspace name, relative time (how long it has run / waited).
-- **Recent**: hovering a row reveals `×` to hide just that entry; "Clear" in the group header empties all of them. Clearing does not immediately write the current session back — recording resumes once you switch to another session.
+- **Recent**: clicking a row jumps to that session **and removes it from history**; the `×` is always visible and removes just that entry; "Clear" in the group header empties all of them. Removing or clearing does not immediately write the current session back — recording resumes once you switch to another session.
 - When the sidebar is a 56 px icon rail, only the icon and the "needs you" count remain (blocked + failed + done).
 - Each group lists at most 30 rows; the rest show "N more".
 
@@ -86,15 +88,15 @@ Collapse the sidebar and the task row disappears with it — you had to expand t
 - Clicking it opens the same task panel (history included); click any row to jump to that session;
 - When the sidebar is a Windows-style 56 px icon rail, it moves to the right of the rail.
 
-## History: the last three sessions
+## History: the last six sessions
 
 "Open a finished session → glance at it → get pulled away → come back and forget where I was" is what history catches:
 
 - The trigger is not "which row you clicked" but the host's `retainedBy.mainView > 0` (the session the main view is showing). So every route counts: opened from the sidebar, reopened from history, or newly created;
-- **Only three entries**, ordered by the last time you were there; deleted or archived sessions drop out automatically;
+- **Only six entries**, ordered by the last time you were there; deleted or archived sessions drop out automatically;
 - Sessions already listed under blocked / failed / running / done are not repeated in history;
 - Stored in `localStorage` (`dsh-unread-badge:history`), so reloads and restarts keep it;
-- Each entry can be hidden on its own (`×` on hover) or cleared; the whole group can be switched off in Settings.
+- Opening an entry jumps to that session and removes it from history; each entry can also be removed on its own (`×`, always visible) or cleared; the whole group can be switched off in Settings.
 
 ## Where the data comes from
 
@@ -129,7 +131,7 @@ Uninstall through Plugin Manager; preferences and history stay in `localStorage`
 - **Floating handle while the sidebar is collapsed**: master switch for the left-edge handle;
 - **Dock number badge**: master switch;
 - **Workspace dots**: master switch;
-- **History (last 3 sessions)**: switches the history group; turning it off stops recording but keeps existing entries;
+- **History (last 6 sessions)**: switches the history group; turning it off stops recording but keeps existing entries;
 - **Show a blue dot for running sessions**: turn off to only surface unread and failed work.
 
 Preferences live in `localStorage` under `dsh-unread-badge:prefs`.
@@ -140,11 +142,13 @@ In the DevTools console (⌘⌥I):
 
 ```js
 __dshUnreadBadge.state()
-// { badgeCount, badgeSupported, dock, dots, running, panel, float, history, recent, current, errors, workspaces }
+// { badgeCount, badgeSupported, dock, dots, running, panel, float, history, recent, finished, current, errors, workspaces }
 __dshUnreadBadge.tasks()     // the snapshot the panel uses: { counts, groups, total }
 __dshUnreadBadge.refresh()   // recompute immediately
 __dshUnreadBadge.state().recent   // history entries [{ id, at }], newest first
-__dshUnreadBadge.forget('id')     // hide one history entry
+__dshUnreadBadge.state().finished // plugin-recorded "just finished" entries [{ id, at }]
+__dshUnreadBadge.openRecent('id') // what clicking a history row does: jump + remove
+__dshUnreadBadge.forget('id')     // remove one history entry
 __dshUnreadBadge.clearHistory()   // clear history
 ```
 
@@ -160,6 +164,7 @@ __dshUnreadBadge.clearHistory()   // clear history
 - **The task popover uses hand-computed anchors**: the sidebar clips `overflow`, so the popover is `position: fixed` above the trigger row and re-measures on resize/scroll. On very narrow windows it sticks to the edge and narrows to 240 px.
 - **The floating handle infers the sidebar shape from DOM markers**: `[data-sidebar-scrollport]` (expanded) and the rail width measured from `[data-sidebar-toggle]`. A DSH sidebar restructure means updating those selectors; when detection fails it falls back to "expanded", so the handle stays hidden and nothing else breaks.
 - **History is local**: it lives in `localStorage`, so another browser or a cache wipe loses it; only the session id and "last visited" time are stored, and titles always come from the live host.
+- **The extra Done state is local too**: the plugin's "just finished" record lives in `localStorage` (`dsh-unread-badge:finished`) and is pruned after 7 days; a cache wipe only loses that extra Done state, the host's own unread signal still works.
 - **Relative times refresh once a minute**; session titles resolve `title` → `displayTitle` → directory name → session id.
 
 ## Credits
@@ -175,7 +180,7 @@ Both are MIT, so even snippet-level borrowing is permitted with attribution; thi
 
 ```sh
 node --check client.js
-node test/smoke.mjs      # offline smoke: host stubs + aggregation + dots + badge + error fallback + task snapshot (blocked/running/done/history + hiding history)
+node test/smoke.mjs      # offline smoke: host stubs + aggregation + dots + badge + error fallback + task snapshot (blocked/running/done/history) + finish-then-history + 6-entry history and click-to-remove
 ```
 
 `client.js` is a module the browser can load directly (`window.__ModuleLoader__.load`); reload the page after edits, there is no build step. `index.js` is an empty Host half so the bundle row resolves.

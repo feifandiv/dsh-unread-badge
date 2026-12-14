@@ -1,5 +1,5 @@
 /**
- * 未读角标 · client half（0.3.0）
+ * 未读角标 · client half（0.3.1）
  *
  * 同一份事实，五处呈现：
  *
@@ -22,10 +22,16 @@
  *      面板，不用先把侧栏展开。可以上下拖动，位置记在本地。侧栏收起成
  *      56px 图标条时它会自动让开那条竖条，停在竖条右侧。
  *
- *   ⑤ 历史 —— 自动记下你最近真正打开过的 3 个会话（看 `retainedBy.mainView`，
+ *   ⑤ 历史 —— 自动记下你最近真正打开过的 6 个会话（看 `retainedBy.mainView`，
  *      从侧栏点、从历史点、从任何地方跳过去都算），存在本地，刷新不丢。
  *      只显示当前不在「卡住/失败/进行中/完成」里的那几条，避免和上面重复；
- *      每条可以手动隐藏，也可以一键清空。
+ *      点开一条就跳过去并把它从历史移除；每条可以单独移除，也可以一键清空。
+ *
+ *   ⑥ 「刚跑完」 —— 宿主会把正在主视图显示的会话的 `completionUnread` 清掉，
+ *      只信未读位的话，你正看着跑完的那个会漏掉完成态、直接掉进历史。所以
+ *      插件自己记一份：会话从「运行中/卡住」变成「空闲且无错误」时落一笔，
+ *      直到你打开/切回它（或它重新跑、报错、消失）才清。只喂给「完成」组，
+ *      不混进 Dock 角标的未读计数。
  *
  * 事实来源（全部只读，不自己记账，失败除外）：
  *   - `uiSession.sessionStatus` → Map<id, {running, pendingInteraction, completionUnread}>
@@ -33,7 +39,7 @@
  *   - `uiWorkspace.workspaces.list` → 工作区 → 会话 id 的归属与工作区名
  *   - `remote.$on('api-session/error')` → 失败（宿主不保留失败的未读位，只能事件驱动自己记）
  *
- * 状态优先级：卡住（等你）> 失败 > 运行中 > 完成未读。
+ * 状态优先级：卡住（等你）> 失败 > 运行中 > 完成（未读，或插件记的「刚跑完」）。
  */
 
 window.__ModuleLoader__.load({
@@ -47,14 +53,17 @@ window.__ModuleLoader__.load({
     const NS = 'unreadBadge';
     const PREFS_KEY = 'dsh-unread-badge:prefs';
     const HISTORY_KEY = 'dsh-unread-badge:history';
+    const FINISHED_KEY = 'dsh-unread-badge:finished';
     const FLOAT_KEY = 'dsh-unread-badge:float-top';
     const STYLE_ID = 'dsh-unread-badge-style';
     const DOT_ATTR = 'data-dsh-unread-dot';
     const ROW_SELECTOR = '[data-row-key^="workspace:"]';
     const ROW_PREFIX = 'workspace:';
     const PANEL_LIMIT = 30;
-    /** 历史只留 3 条：不增加，够回到刚才待过的地方就行。 */
-    const HISTORY_LIMIT = 3;
+    /** 历史只留 6 条：够回到刚才待过的地方，也不至于把面板撑太长。 */
+    const HISTORY_LIMIT = 6;
+    /** 「刚跑完」记录最多留 7 天，太老的启动时直接丢掉，避免无限增长。 */
+    const FINISHED_TTL = 7 * 24 * 60 * 60 * 1000;
 
     const DEFAULTS = { dock: true, dots: true, running: true, panel: true, float: true, history: true };
 
@@ -84,7 +93,7 @@ window.__ModuleLoader__.load({
 
     let prefs = readPrefs();
 
-    // ── 历史（最近待过的 3 个会话） ──────────────────────────────────
+    // ── 历史（最近待过的 6 个会话） ──────────────────────────────────
     /** [{ id, at }]，越靠前越新；只存会话 id 和时间，标题从宿主实况里取。 */
     function readHistory() {
       try {
@@ -119,6 +128,8 @@ window.__ModuleLoader__.load({
     let history = readHistory();
     /** 上一次记录过的"当前会话"，只有真的换到别的会话才写历史。 */
     let lastCurrentId = '';
+    /** 历史行被点开时的一次性标记：`rememberVisit` 遇到它先跳过，别把刚移除的又写回来。 */
+    let skipRemember = '';
 
     function sameHistory(left, right) {
       if (left.length !== right.length) return false;
@@ -152,6 +163,52 @@ window.__ModuleLoader__.load({
       history = [];
       writeHistory(history);
       refresh();
+    }
+
+    // ── 「刚跑完」（宿主会清掉主视图那个会话的完成未读，这里自己补一份） ──
+    /** sessionId -> 这一轮完成的时间。 */
+    function readFinished() {
+      const next = new Map();
+      try {
+        const raw = window.localStorage.getItem(FINISHED_KEY);
+        if (!raw) return next;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return next;
+        const now = Date.now();
+        for (const sessionId of Object.keys(parsed)) {
+          if (typeof sessionId !== 'string' || sessionId === '') continue;
+          const at = parsed[sessionId];
+          if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) continue;
+          if (now - at > FINISHED_TTL) continue;
+          next.set(sessionId, at);
+        }
+      } catch (error) {
+        /* 存储不可用时只是没有"刚跑完"记录，完成态仍按宿主未读位算 */
+      }
+      return next;
+    }
+
+    function writeFinished(next) {
+      try {
+        const plain = {};
+        for (const [sessionId, at] of next) plain[sessionId] = at;
+        window.localStorage.setItem(FINISHED_KEY, JSON.stringify(plain));
+      } catch (error) {
+        /* 存储不可用时只保留本次内存里的记录 */
+      }
+    }
+
+    let finished = readFinished();
+
+    function markFinished(sessionId, at) {
+      finished.set(sessionId, at);
+      writeFinished(finished);
+    }
+
+    function dropFinished(sessionId) {
+      if (!finished.has(sessionId)) return;
+      finished.delete(sessionId);
+      writeFinished(finished);
     }
 
     // ── 悬浮球位置（像素；只在本地） ────────────────────────────────
@@ -250,7 +307,7 @@ window.__ModuleLoader__.load({
       .dshub_empty{padding:14px 10px 16px;font-size:12px;line-height:17px;color:var(--dsw-alias-label-tertiary);text-align:center}
       .dshub_more{padding:6px 8px;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary)}
 
-      /* ── 历史：只留最近 3 个，逐条可隐藏 ── */
+      /* ── 历史：最近 6 个，逐条可移除（× 常驻，不靠 hover 才发现） ── */
       .dshub_groupAction{margin-inline-start:auto;border:none;background:transparent;padding:2px 6px;border-radius:6px;
         font:inherit;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary);cursor:pointer}
       .dshub_groupAction:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));
@@ -264,8 +321,8 @@ window.__ModuleLoader__.load({
         border:1.5px solid var(--dsw-alias-label-tertiary,#9ca3af);box-sizing:border-box;opacity:.8}
       .dshub_recentDrop{flex:none;width:22px;height:22px;margin-inline-end:4px;border:none;border-radius:6px;
         background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;line-height:1;font-size:13px;
-        opacity:0;transition:opacity .12s ease,background-color .12s ease}
-      .dshub_recent:hover .dshub_recentDrop,.dshub_recentDrop:focus-visible{opacity:1}
+        transition:background-color .12s ease,color .12s ease}
+      .dshub_recentDrop:focus-visible{outline:2px solid var(--dsw-alias-brand-fill,#4d6bfe);outline-offset:-2px}
       .dshub_recentDrop:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.16));
         color:var(--dsw-alias-label-primary)}
 
@@ -294,7 +351,7 @@ window.__ModuleLoader__.load({
     // ── 文案 ────────────────────────────────────────────────────────
     const ZH = {
       title: '未读提醒',
-      desc: 'Dock 图标显示未读数字；侧栏底部列出进行中、卡住和刚完成的会话；侧栏收起后左边缘留一个悬浮球；最近待过的 3 个会话留在历史里。',
+      desc: 'Dock 图标显示未读数字；侧栏底部列出进行中、卡住和刚完成的会话；侧栏收起后左边缘留一个悬浮球；最近待过的 6 个会话留在历史里。',
       dock: 'Dock 数字角标',
       dockHint: '完成的回复没打开过、或这一轮出错，都算一个未读。',
       dots: '工作区提醒点',
@@ -305,8 +362,8 @@ window.__ModuleLoader__.load({
       panelHint: '在侧栏底部常驻一行：几个在进行、几个卡住、几个完成，点开看明细。',
       float: '侧栏收起时的悬浮球',
       floatHint: '侧栏收起来后，窗口左边缘留一个悬浮入口：不用展开侧栏就能看任务、点回会话，可以上下拖。',
-      history: '历史（最近 3 个会话）',
-      historyHint: '自动记下你最近待过的 3 个会话，刷新不丢；可以逐条隐藏或一键清空。',
+      history: '历史（最近 6 个会话）',
+      historyHint: '自动记下你最近待过的 6 个会话，刷新不丢；点开一条会跳过去并把它从历史移除，也可以单独移除或一键清空。',
       legendUnread: '完成未读',
       legendError: '出错',
       legendRunning: '运行中',
@@ -335,12 +392,12 @@ window.__ModuleLoader__.load({
       groupHistory: '历史',
       clearHistory: '清空',
       clearHint: '清空历史',
-      dropHistory: '隐藏这条',
+      dropHistory: '从历史移除',
     };
 
     const EN = {
       title: 'Unread badge',
-      desc: 'A number on the Dock icon for unopened replies, a task row at the bottom of the sidebar, a floating handle on the left edge once the sidebar collapses, and the last three sessions you visited.',
+      desc: 'A number on the Dock icon for unopened replies, a task row at the bottom of the sidebar, a floating handle on the left edge once the sidebar collapses, and the last six sessions you visited.',
       dock: 'Dock number badge',
       dockHint: 'An unopened finished reply, or a failed run, counts as one unread.',
       dots: 'Workspace dots',
@@ -351,8 +408,8 @@ window.__ModuleLoader__.load({
       panelHint: 'A persistent row above Settings: how many are running, blocked or finished, with a click-through list.',
       float: 'Floating entry while the sidebar is collapsed',
       floatHint: 'A small handle on the left edge stays after the sidebar collapses: open the task panel and jump back without expanding it. Drag it up or down.',
-      history: 'History (last 3 sessions)',
-      historyHint: 'Automatically remembers the last three sessions you actually visited, persisted across reloads; hide one or clear all.',
+      history: 'History (last 6 sessions)',
+      historyHint: 'Automatically remembers the last six sessions you actually visited, persisted across reloads; opening one jumps there and removes it from the list, and you can remove one or clear all.',
       legendUnread: 'Finished, unread',
       legendError: 'Failed',
       legendRunning: 'Running',
@@ -380,7 +437,7 @@ window.__ModuleLoader__.load({
       groupHistory: 'Recent',
       clearHistory: 'Clear',
       clearHint: 'Clear recent sessions',
-      dropHistory: 'Hide this one',
+      dropHistory: 'Remove from history',
     };
 
     // ── 状态 ────────────────────────────────────────────────────────
@@ -389,6 +446,10 @@ window.__ModuleLoader__.load({
     /** sessionId -> 第一次看到它处于该状态的时间，用来显示「跑了多久 / 等了多久」 */
     const runningSince = new Map();
     const blockedSince = new Map();
+    /** sessionId -> 上一次是不是「在跑或在等你」，用来抓「跑完」这一刻 */
+    const lastBusy = new Map();
+    /** sessionId -> 上一次是不是主视图正在显示，用来抓「从没看过 → 看过」的跃迁 */
+    const lastViewed = new Map();
     /** workspaceKey -> { unread, error, running }，给 DOM 层用 */
     let aggregates = new Map();
     let badgeCount = 0;
@@ -473,13 +534,13 @@ window.__ModuleLoader__.load({
       return '';
     }
 
-    /** 一条会话事实 → 面板上的状态；优先级：卡住 > 失败 > 运行中 > 完成未读。 */
+    /** 一条会话事实 → 面板上的状态；优先级：卡住 > 失败 > 运行中 > 完成（未读或刚跑完）。 */
     function factState(fact) {
       if (!fact) return '';
       if (fact.kind !== '') return 'blocked';
       if (fact.error) return 'failed';
       if (fact.running) return 'running';
-      if (fact.unread) return 'done';
+      if (fact.unread || fact.finished) return 'done';
       return '';
     }
 
@@ -538,7 +599,25 @@ window.__ModuleLoader__.load({
           unread: (status && status.completionUnread === true) || summary.completed === true,
           error: errors.has(sessionId),
           kind: pendingKind(status),
+          finished: false,
         };
+
+        // 「刚跑完」自己补一份，而且必须用"上一轮还在跑/在等你、这一轮空闲且没报错"
+        // 来判：只看宿主未读位的话，正在主视图显示的会话跑完时 unread 是 false，
+        // 会被当成什么都没有，直接掉进历史。
+        const busy = fact.running || fact.kind !== '';
+        const viewed = isViewed(summary);
+        if (finished.has(sessionId)) {
+          // 清除只看跃迁和事件，不看"当前处于查看态"：正看着它跑完的会话，
+          // 要等你离开再回来才清。
+          if (lastViewed.get(sessionId) === false && viewed) dropFinished(sessionId);
+          else if (busy || fact.error) dropFinished(sessionId);
+        }
+        if (lastBusy.get(sessionId) === true && !busy && !fact.error) markFinished(sessionId, now);
+        lastBusy.set(sessionId, busy);
+        lastViewed.set(sessionId, viewed);
+        fact.finished = finished.has(sessionId);
+
         facts.set(sessionId, fact);
         if (fact.unread || fact.error) unread += 1;
 
@@ -579,6 +658,20 @@ window.__ModuleLoader__.load({
       for (const sessionId of Array.from(runningSince.keys())) if (!facts.has(sessionId)) runningSince.delete(sessionId);
       for (const sessionId of Array.from(blockedSince.keys())) if (!facts.has(sessionId)) blockedSince.delete(sessionId);
 
+      // 会话消失 / 归档 / 其实是子代理：不再保留「刚跑完」记录和判定基线
+      for (const sessionId of Array.from(finished.keys())) {
+        const summary = byId[sessionId];
+        if (archived.has(sessionId)) { dropFinished(sessionId); continue; }
+        if (list && list.phase === 'ready' && (summary === undefined || isSubagent(summary))) dropFinished(sessionId);
+      }
+      if (list && list.phase === 'ready') {
+        for (const sessionId of Array.from(lastBusy.keys())) {
+          if (facts.has(sessionId)) continue;
+          lastBusy.delete(sessionId);
+          lastViewed.delete(sessionId);
+        }
+      }
+
       // 当前会话 = 主视图正在显示的那个（宿主自己也用 `mainView > 0` 找它）。
       // 只有真的换到另一个会话才记一笔：停在原地、开合面板都不会重复记。
       let currentId = '';
@@ -590,7 +683,14 @@ window.__ModuleLoader__.load({
       }
       if (currentId !== '' && currentId !== lastCurrentId) {
         lastCurrentId = currentId;
-        rememberVisit(currentId);
+        // 从历史行点开的那个会话，这一次不要再被写回历史（它刚被用户移除）；
+        // 用户切到别的会话后标记就作废，回到它时照常记录。
+        if (skipRemember !== '' && skipRemember === currentId) {
+          skipRemember = '';
+        } else {
+          if (skipRemember !== '' && skipRemember !== currentId) skipRemember = '';
+          rememberVisit(currentId);
+        }
       }
 
       // 会话被删掉或归档后，历史里那一条也一起清掉，免得点进去扑空。
@@ -848,7 +948,7 @@ window.__ModuleLoader__.load({
       ]);
     }
 
-    /** 历史里的一行：一个空心中性圆点 + 可以单独隐藏的 ×。 */
+    /** 历史里的一行：一个空心中性圆点 + 常驻的移除 ×。 */
     function RecentRow(props) {
       const task = props.task;
       const t = props.t;
@@ -915,7 +1015,7 @@ window.__ModuleLoader__.load({
                 ]),
                 group.key === 'history'
                   ? group.items.map((task) => h(RecentRow, {
-                      key: task.id, task: task, t: t, onOpen: props.onOpen, onDrop: props.onDropHistory,
+                      key: task.id, task: task, t: t, onOpen: props.onOpenRecent, onDrop: props.onDropHistory,
                     }))
                   : group.items.map((task) => h(TaskRow, {
                       key: task.id, task: task, t: t, onOpen: props.onOpen,
@@ -928,6 +1028,23 @@ window.__ModuleLoader__.load({
 
     function dropHistory(sessionId) {
       forgetVisit(sessionId);
+      refresh();
+    }
+
+    /**
+     * 历史行「点开」= 跳过去 + 该条从历史移除。`buildSnapshot` 里的
+     * `rememberVisit(currentId)` 会把当前会话立刻写回历史，所以先置一次性标记
+     * 让那一次跳过，等真的切到别的会话再恢复正常记录。
+     */
+    function openRecentSession(sessionId, close, openSession) {
+      skipRemember = typeof sessionId === 'string' ? sessionId : '';
+      forgetVisit(sessionId);
+      if (typeof close === 'function') close();
+      try {
+        if (typeof openSession === 'function') openSession(sessionId);
+      } catch (error) {
+        /* 会话可能已经不在了 */
+      }
       refresh();
     }
 
@@ -1016,6 +1133,7 @@ window.__ModuleLoader__.load({
           needsYou: needsYou,
           compact: !wide,
           onOpen: openSession,
+          onOpenRecent: (sessionId) => openRecentSession(sessionId, () => setOpen(false), props.openSession),
           onDropHistory: dropHistory,
           onClearHistory: clearHistory,
         })) : null,
@@ -1187,6 +1305,7 @@ window.__ModuleLoader__.load({
           needsYou: needsYou,
           compact: false,
           onOpen: openSession,
+          onOpenRecent: (sessionId) => openRecentSession(sessionId, () => setOpen(false), props.openSession),
           onDropHistory: dropHistory,
           onClearHistory: clearHistory,
         })) : null,
@@ -1405,6 +1524,7 @@ window.__ModuleLoader__.load({
           float: prefs.float,
           history: prefs.history,
           recent: history.map((entry) => ({ id: entry.id, at: entry.at })),
+          finished: Array.from(finished.entries()).map(([id, at]) => ({ id, at })),
           current: lastCurrentId,
           errors: Array.from(errors.keys()),
           workspaces: Array.from(aggregates.entries()).map(([key, value]) => ({ key, ...value })),
@@ -1413,6 +1533,7 @@ window.__ModuleLoader__.load({
         refresh: () => refresh(),
         prefs: () => Object.assign({}, prefs),
         forget: (sessionId) => dropHistory(sessionId),
+        openRecent: (sessionId) => openRecentSession(sessionId, null, null),
         clearHistory: () => clearHistory(),
       };
 

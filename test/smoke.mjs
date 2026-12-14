@@ -232,4 +232,153 @@ assert(blocked.groups[0].items[0].title === '出错', '卡住项标题正确');
 const state = window.__dshUnreadBadge.state();
 assert(state.badgeCount === 0 && state.errors.length === 0, '调试口状态同步');
 
-console.log('\nstate =', JSON.stringify(state));
+// ── 0.3.1 A：跑完先进「完成」，查看后才转历史 ──────────────────────
+// 宿主会清掉主视图那个会话的 completionUnread，所以"跑完"不能只看 unread。
+list.update({
+  phase: 'ready',
+  ids: ['s5'],
+  byId: { s5: { id: 's5', title: '刚跑完', running: true, retainedBy: { mainView: 0 } } },
+});
+status.update(new Map([['s5', { running: true, completionUnread: false }]]));
+flushRaf();
+assert(window.__dshUnreadBadge.tasks().counts.running === 1, 's5 在跑 → 进行中');
+
+list.update({
+  phase: 'ready',
+  ids: ['s5'],
+  byId: { s5: { id: 's5', title: '刚跑完', running: false, retainedBy: { mainView: 0 } } },
+});
+status.update(new Map([['s5', { running: false, completionUnread: false }]]));
+flushRaf();
+const finishedSnap = window.__dshUnreadBadge.tasks();
+const finishedGroup = finishedSnap.groups.find((group) => group.key === 'done');
+assert(finishedSnap.counts.done === 1 && finishedGroup.items[0].id === 's5', '跑完（unread=false）→ 进完成组');
+assert(window.__dshUnreadBadge.state().badgeCount === 0, '「刚跑完」不混进 Dock 角标');
+assert((window.localStorage.getItem('dsh-unread-badge:finished') || '').includes('s5'), '「刚跑完」落盘');
+
+list.update({
+  phase: 'ready',
+  ids: ['s5'],
+  byId: { s5: { id: 's5', title: '刚跑完', running: false, retainedBy: { mainView: 1 } } },
+});
+flushRaf();
+const afterOpen = window.__dshUnreadBadge.tasks();
+assert(afterOpen.counts.done === 0, '查看后离开完成组');
+assert(window.__dshUnreadBadge.state().finished.length === 0, '查看后清掉「刚跑完」记录');
+const openedHistory = afterOpen.groups.find((group) => group.key === 'history');
+assert(openedHistory !== undefined && openedHistory.items.some((item) => item.id === 's5'), '查看后转进历史');
+
+// "正看着它跑完"的会话：先留在完成，离开后再回来才清。
+list.update({
+  phase: 'ready',
+  ids: ['s6'],
+  byId: { s6: { id: 's6', title: '看着它跑完', running: true, retainedBy: { mainView: 1 } } },
+});
+status.update(new Map([['s6', { running: true, completionUnread: false }]]));
+flushRaf();
+list.update({
+  phase: 'ready',
+  ids: ['s6'],
+  byId: { s6: { id: 's6', title: '看着它跑完', running: false, retainedBy: { mainView: 1 } } },
+});
+status.update(new Map([['s6', { running: false, completionUnread: false }]]));
+flushRaf();
+const watching = window.__dshUnreadBadge.tasks();
+assert(watching.counts.done === 1 && watching.groups.find((group) => group.key === 'done').items[0].id === 's6',
+  '正看着跑完 → 仍进完成组');
+
+list.update({
+  phase: 'ready',
+  ids: ['s6'],
+  byId: { s6: { id: 's6', title: '看着它跑完', running: false, retainedBy: { mainView: 0 } } },
+});
+flushRaf();
+assert(window.__dshUnreadBadge.tasks().counts.done === 1, '离开后完成组还在');
+
+list.update({
+  phase: 'ready',
+  ids: ['s6'],
+  byId: { s6: { id: 's6', title: '看着它跑完', running: false, retainedBy: { mainView: 1 } } },
+});
+flushRaf();
+const returned = window.__dshUnreadBadge.tasks();
+assert(returned.counts.done === 0, '切回来之后才离开完成组');
+assert(returned.groups.find((group) => group.key === 'history').items.some((item) => item.id === 's6'),
+  '切回来之后进历史');
+
+// 重新开跑 / 报错也会清掉「刚跑完」。
+function finishS7() {
+  list.update({
+    phase: 'ready',
+    ids: ['s7'],
+    byId: { s7: { id: 's7', title: '再跑一次', running: false, retainedBy: { mainView: 0 } } },
+  });
+  status.update(new Map([['s7', { running: false, completionUnread: false }]]));
+  flushRaf();
+}
+list.update({
+  phase: 'ready',
+  ids: ['s7'],
+  byId: { s7: { id: 's7', title: '再跑一次', running: true, retainedBy: { mainView: 0 } } },
+});
+status.update(new Map([['s7', { running: true, completionUnread: false }]]));
+flushRaf();
+finishS7();
+assert(window.__dshUnreadBadge.tasks().counts.done === 1, 's7 跑完 → 完成');
+
+list.update({
+  phase: 'ready',
+  ids: ['s7'],
+  byId: { s7: { id: 's7', title: '再跑一次', running: true, retainedBy: { mainView: 0 } } },
+});
+status.update(new Map([['s7', { running: true, completionUnread: false }]]));
+flushRaf();
+assert(window.__dshUnreadBadge.state().finished.length === 0, '重新开跑清掉「刚跑完」');
+assert(window.__dshUnreadBadge.tasks().counts.done === 0, '重新开跑后不再留在完成组');
+
+finishS7();
+errorHandler('s7', '模型调用失败');
+flushRaf();
+assert(window.__dshUnreadBadge.state().finished.length === 0, '报错清掉「刚跑完」');
+assert(window.__dshUnreadBadge.tasks().counts.failed === 1, '报错后进失败组');
+
+// ── 0.3.1 B：历史 6 条；点开即移除并落盘 ─────────────────────────
+function visitHistory(index) {
+  const ids = [];
+  const byId = {};
+  for (let slot = 1; slot <= 7; slot += 1) {
+    ids.push('h' + slot);
+    byId['h' + slot] = {
+      id: 'h' + slot,
+      title: '历史' + slot,
+      running: false,
+      retainedBy: { mainView: slot === index ? 1 : 0 },
+    };
+  }
+  list.update({ phase: 'ready', ids, byId });
+  flushRaf();
+}
+for (let index = 1; index <= 7; index += 1) visitHistory(index);
+const capped = window.__dshUnreadBadge.state().recent;
+assert(capped.length === 6, '历史最多 6 条');
+assert(capped.map((entry) => entry.id).join(',') === 'h7,h6,h5,h4,h3,h2', '历史按最近的 6 条保留（最老的被挤掉）');
+const cappedGroup = window.__dshUnreadBadge.tasks().groups.find((group) => group.key === 'history');
+assert(cappedGroup.count === 6 && cappedGroup.items.length === 6, '历史分组也按 6 条渲染');
+
+// 点开历史里的 h6 = 跳过去 + 从历史移除；立即重算不会又被 rememberVisit 写回。
+window.__dshUnreadBadge.openRecent('h6');
+assert(!window.__dshUnreadBadge.state().recent.some((entry) => entry.id === 'h6'), '点开的历史条目立刻移除');
+assert(!(window.localStorage.getItem('dsh-unread-badge:history') || '').includes('"h6"'), '移除立刻落盘');
+assert(window.__dshUnreadBadge.state().recent.length === 5, '点开一条后剩 5 条');
+
+// 宿主真的切到 h6（retainedBy 变化）：一次性标记挡住写回。
+visitHistory(6);
+assert(!window.__dshUnreadBadge.state().recent.some((entry) => entry.id === 'h6'), '切到被移除的会话也不写回');
+
+// 切到别的会话 → 恢复正常记录；再回到 h6 时重新记上。
+visitHistory(5);
+visitHistory(6);
+const restored = window.__dshUnreadBadge.state().recent;
+assert(restored[0].id === 'h6' && restored.length === 6, '切到别的会话后恢复正常记录');
+
+console.log('\nstate =', JSON.stringify(window.__dshUnreadBadge.state()));

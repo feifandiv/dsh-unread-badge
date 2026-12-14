@@ -1,7 +1,7 @@
 {
   "name": "@fanfan4589/dsh-unread-badge",
-  "version": "0.3.0",
-  "description": "Unread badge and task radar for DeepSeek Harness: a Dock number badge, a persistent sidebar task row (running / blocked / done with a click-through list), a floating handle while the sidebar is collapsed, and the last three sessions you visited. · 未读角标 + 侧栏任务总览 + 悬浮球 + 历史。",
+  "version": "0.3.1",
+  "description": "Unread badge and task radar for DeepSeek Harness: a Dock number badge, a persistent sidebar task row (running / blocked / done with a click-through list), a floating handle while the sidebar is collapsed, and the last six sessions you visited. · 未读角标 + 侧栏任务总览 + 悬浮球 + 历史。",
   "type": "module",
   "license": "MIT",
   "author": "feifandiv",
