@@ -459,6 +459,7 @@ window.__ModuleLoader__.load({
     /** apply() 装好之后由设置页调用：偏好变了立刻重算 */
     let refresh = function () {};
     let badgeSupported = false;
+    let sessionStatusWarned = false;
 
     // 任务快照（给侧栏面板的组件用）
     const taskListeners = new Set();
@@ -545,12 +546,21 @@ window.__ModuleLoader__.load({
     }
 
     // ── 核心：重算聚合 + 任务快照 ──────────────────────────────────
+    function warnSessionStatusOnce(operation, error) {
+      if (sessionStatusWarned) return;
+      sessionStatusWarned = true;
+      console.warn('[dsh-unread-badge] uiSession.sessionStatus.' + operation + ' failed; unread status may be incomplete.', error);
+    }
+
     function buildSnapshot(ctx) {
       let list;
       let statuses;
       let workspaces;
       try { list = ctx.sessions.list.getSnapshot(); } catch (error) { list = undefined; }
-      try { statuses = ctx.uiSession.sessionStatus.getSnapshot(); } catch (error) { statuses = undefined; }
+      try { statuses = ctx.uiSession.sessionStatus.getSnapshot(); } catch (error) {
+        statuses = undefined;
+        warnSessionStatusOnce('getSnapshot', error);
+      }
       try { workspaces = ctx.uiWorkspace.workspaces.list.getSnapshot(); } catch (error) { workspaces = undefined; }
 
       const byId = (list && list.byId) || {};
@@ -1409,7 +1419,7 @@ window.__ModuleLoader__.load({
     }
 
     // ── 插件体 ──────────────────────────────────────────────────────
-    const inject = ['sessions', 'uiSession', 'uiWorkspace', 'locale', 'slots'];
+    const inject = ['sessions', 'uiSession', 'uiSession.sessionStatus', 'uiWorkspace', 'locale', 'slots'];
 
     function apply(ctx) {
       disposed = false;
@@ -1440,7 +1450,9 @@ window.__ModuleLoader__.load({
       // 宿主事实：会话状态 + 会话列表 + 工作区归属
       ctx.effect(() => {
         const disposers = [];
-        try { disposers.push(ctx.uiSession.sessionStatus.subscribe(refresh)); } catch (error) { /* 老宿主没有这个 store */ }
+        try { disposers.push(ctx.uiSession.sessionStatus.subscribe(refresh)); } catch (error) {
+          warnSessionStatusOnce('subscribe', error);
+        }
         try { disposers.push(ctx.sessions.list.subscribe(refresh)); } catch (error) { /* 列表不可订阅时靠下面的定时兜底 */ }
         try {
           const workspaceList = ctx.uiWorkspace && ctx.uiWorkspace.workspaces && ctx.uiWorkspace.workspaces.list;
