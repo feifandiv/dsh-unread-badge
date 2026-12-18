@@ -83,8 +83,9 @@ const window = {
 };
 
 let loaded = null;
+const warnings = [];
 const sandbox = {
-  window, document, navigator, console,
+  window, document, navigator, console: { ...console, warn: (...args) => warnings.push(args) },
   MutationObserver: class { observe() {} disconnect() {} },
   requestAnimationFrame: window.requestAnimationFrame,
   setInterval: window.setInterval,
@@ -148,7 +149,14 @@ for (const key of ['ws-a', 'ws-b']) {
 let errorHandler = null;
 const ctx = {
   sessions: { list },
-  uiSession: { sessionStatus: status },
+  uiSession: {
+    get sessionStatus() {
+      if (!mod.inject.includes('uiSession') || !mod.inject.includes('uiSession.sessionStatus')) {
+        throw new Error('sessionStatus injection denied');
+      }
+      return status;
+    },
+  },
   uiWorkspace: { workspaces: { list: workspaces } },
   locale: { register: () => () => {}, bind: () => (key) => key },
   slots: {
@@ -170,7 +178,7 @@ function assert(condition, message) {
 const dotA = rows[0].children.find((c) => c.hasAttribute('data-dsh-unread-dot'));
 const dotB = rows[1].children.find((c) => c.hasAttribute('data-dsh-unread-dot'));
 
-assert(mod.inject.join(',') === 'sessions,uiSession,uiWorkspace,locale,slots', 'inject 列表');
+assert(mod.inject.join(',') === 'sessions,uiSession,uiSession.sessionStatus,uiWorkspace,locale,slots', 'inject 列表包含 sessionStatus');
 assert(registrations.includes('sidebar.footer.action:unreadBadge'), '注册进侧栏底部 footer.action');
 assert(registrations.includes('shell.overlay:unreadBadge.float'), '注册进 shell.overlay 悬浮层');
 assert(registrations.includes('settings.general.item:unreadBadge'), '注册设置项');
@@ -178,6 +186,13 @@ assert(dotA !== undefined, 'ws-a 行插入了点');
 assert(dotA.getAttribute('data-tone') === 'unread', 'ws-a 是绿色未读点');
 assert(dotB !== undefined && dotB.getAttribute('data-tone') === 'running', 'ws-b 是没有未读时的蓝色运行点');
 assert(badges.length === 1 && badges[0][0] === 'set' && badges[0][1] === 1, 'Dock 角标 = 1（只有 s1 未读）');
+assert(window.__dshUnreadBadge.state().badgeCount === 1, 'completionUnread 计入调试口角标');
+
+// 只变更状态 store，验证订阅能立即驱动角标。
+status.update(new Map([...status.getSnapshot(), ['s2', { running: false, completionUnread: true }]]));
+assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 2, '仅 sessionStatus 更新 → 角标 2');
+status.update(new Map([...status.getSnapshot(), ['s2', { running: false, completionUnread: false }]]));
+assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 1, '仅 sessionStatus 清除未读 → 角标 1');
 
 // 一次失败：s2 出错 → 红色 + 角标 2
 errorHandler('s2', '模型调用失败');
@@ -185,6 +200,9 @@ flushRaf();
 const dotB2 = rows[1].children.find((c) => c.hasAttribute('data-dsh-unread-dot'));
 assert(dotB2.getAttribute('data-tone') === 'error', 's2 出错后 ws-b 变红');
 assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 2, '出错计入角标 → 2');
+status.update(new Map([...status.getSnapshot(), ['s2', { running: false, completionUnread: true, pendingInteraction: { kind: 'approval' } }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2 && badges.at(-1)[1] === 2, '同一会话出错、未读且待审批，只计一次');
+status.update(new Map([...status.getSnapshot(), ['s2', { running: false, completionUnread: false }]]));
 
 // 打开 s1（retainedBy.mainView 变 1）+ 宿主清掉未读 → 角标回落
 list.update({
@@ -230,7 +248,29 @@ assert(blocked.groups[0].key === 'blocked', '卡住排在分组第一位');
 assert(blocked.groups[0].items[0].title === '出错', '卡住项标题正确');
 
 const state = window.__dshUnreadBadge.state();
-assert(state.badgeCount === 0 && state.errors.length === 0, '调试口状态同步');
+assert(state.badgeCount === 1 && state.errors.length === 0, '待回答计入调试口角标');
+assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 1, '待回答计入 Dock 角标');
+
+status.update(new Map([...status.getSnapshot(), ['s2', { running: true, completionUnread: false, pendingInteraction: { kind: 'approval' } }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 1, '待审批计入角标');
+assert(window.__dshUnreadBadge.tasks().counts.blocked === 1, '待审批仍归入卡住组');
+
+status.update(new Map([...status.getSnapshot(), ['s1', { running: true, completionUnread: false, pendingInteraction: { kind: 'custom-channel' } }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2 && badges.at(-1)[1] === 2, '自定义 kind 也计入角标');
+assert(window.__dshUnreadBadge.state().workspaces.every((ws) => ws.unread === 0), '挂起交互不增加工作区未读数');
+assert(window.__dshUnreadBadge.tasks().counts.blocked === 1 && window.__dshUnreadBadge.tasks().counts.running === 2, '自定义 kind 保持现有任务分组');
+
+status.update(new Map([...status.getSnapshot(), ['s1', { running: true, completionUnread: true, pendingInteraction: { kind: 'custom-channel' } }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2 && badges.at(-1)[1] === 2, '同一会话挂起且未读，只计一次');
+assert(window.__dshUnreadBadge.state().workspaces.find((ws) => ws.key === 'ws-a').unread === 1, '工作区未读数仍反映完成未读');
+
+status.update(new Map([...status.getSnapshot(), ['s1', { running: true, completionUnread: false, pendingInteraction: { kind: 'custom-channel' } }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2, '清除未读后仍有挂起交互，角标不减');
+status.update(new Map([...status.getSnapshot(), ['s2', { running: true, completionUnread: false, pendingInteraction: null }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 1 && badges.at(-1)[1] === 1, '清除待审批后角标减回 1');
+status.update(new Map([...status.getSnapshot(), ['s1', { running: true, completionUnread: false }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 0 && badges.at(-1)[0] === 'clear', '全部挂起交互清除后角标清空');
+assert(window.__dshUnreadBadge.tasks().counts.running === 3, '交互清除后恢复运行组');
 
 // ── 0.3.1 A：跑完先进「完成」，查看后才转历史 ──────────────────────
 // 宿主会清掉主视图那个会话的 completionUnread，所以"跑完"不能只看 unread。
@@ -382,3 +422,31 @@ const restored = window.__dshUnreadBadge.state().recent;
 assert(restored[0].id === 'h6' && restored.length === 6, '切到别的会话后恢复正常记录');
 
 console.log('\nstate =', JSON.stringify(window.__dshUnreadBadge.state()));
+
+assert(warnings.length === 0, '正常读取和订阅时没有告警');
+
+// 新插件实例分别模拟读取失败，以及订阅和读取同时失败。
+for (const subscriptionFails of [false, true]) {
+  const failingMod = loaded.factory((name) => (name === 'react' ? React : {}));
+  const failure = new Error('sessionStatus unavailable');
+  const disposers = [];
+  warnings.length = 0;
+  failingMod.apply({
+    ...ctx,
+    uiSession: { sessionStatus: {
+      getSnapshot() { throw failure; },
+      subscribe() {
+        if (subscriptionFails) throw failure;
+        return () => {};
+      },
+    } },
+    effect(fn) { disposers.push(fn()); },
+  });
+  window.__dshUnreadBadge.refresh();
+  window.__dshUnreadBadge.refresh();
+  const operation = subscriptionFails ? 'subscribe' : 'getSnapshot';
+  assert(warnings.length === 1 && warnings[0][0].includes('uiSession.sessionStatus.' + operation)
+    && warnings[0][1] === failure, operation + ' 失败时只告警一次（含原始异常）');
+  for (const dispose of disposers.reverse()) if (typeof dispose === 'function') dispose();
+  flushRaf();
+}

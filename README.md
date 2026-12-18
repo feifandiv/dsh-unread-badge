@@ -19,7 +19,7 @@ Adds the two things DeepSeek Harness does not answer on its own: **what is unrea
 
 | Need | Implementation |
 | --- | --- |
-| The red number on the app icon = unread tasks | `navigator.setAppBadge(n)`: a finished reply you have not opened, or a run that errored, counts as one unread; all cleared once opened |
+| The red number on the app icon = sessions needing attention | `navigator.setAppBadge(n)`: each session with an unread finished reply, a failed run, or any pending interaction (question, approval, plan review, or another kind) counts once. Pending interactions count until cleared by the host. |
 | A task overview at the sidebar foot | A persistent row in the `sidebar.footer.action` seat: `2 running · 1 blocked · 3 done`; open it for groups (blocked / failed / running / done) and click any row to jump to that session |
 | A floating handle while the sidebar is collapsed | A small edge handle in the `shell.overlay` seat (only while the sidebar is collapsed): click for the same task panel, drag it up or down, position remembered locally |
 | The last six sessions you visited | Automatically remembers the six sessions you actually opened (from the sidebar, from history, or from anywhere else) in `localStorage`; survives reloads; opening an entry removes it, and one or all can be removed manually |
@@ -36,7 +36,7 @@ Colour priority (one row shows only the highest-priority dot):
 
 "Already seen" reuses the host's own verdict: the session is showing in the main view (`retainedBy.mainView > 0`) or the host cleared `completionUnread`. Failures have no native unread slot, so the plugin tracks them itself and clears on open; starting a new run in the same session also clears the previous failure mark.
 
-The host clears `completionUnread` for the session the main view is showing, so a run that finishes *while you are watching it* would otherwise lose its Done state and fall straight into history. The plugin therefore keeps its own "just finished" record (when a session goes from running/blocked to idle without an error), stores it in `localStorage` (`dsh-unread-badge:finished`, pruned after 7 days) and feeds it **only to the Done group** — the Dock badge still counts only unread + failed. The record is cleared on the next visit (a `retainedBy.mainView > 0` transition, so a session you are watching finish stays in Done until you leave and come back), when it starts a new run, when it errors, or when it is removed/archived.
+The host clears `completionUnread` for the session the main view is showing, so a run that finishes *while you are watching it* would otherwise lose its Done state and fall straight into history. The plugin therefore keeps its own "just finished" record (when a session goes from running/blocked to idle without an error), stores it in `localStorage` (`dsh-unread-badge:finished`, pruned after 7 days) and feeds it **only to the Done group**. The Dock badge counts sessions with an unread completion, a failure, or any `pendingInteraction`. The record is cleared on the next visit (a `retainedBy.mainView > 0` transition, so a session you are watching finish stays in Done until you leave and come back), when it starts a new run, when it errors, or when it is removed/archived.
 
 Subagent sessions are ignored by default — they are steps of the turn you started, not tasks of yours. Archived sessions are ignored too.
 

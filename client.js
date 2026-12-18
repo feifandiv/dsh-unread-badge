@@ -3,7 +3,7 @@
  *
  * 同一份事实，五处呈现：
  *
- *   ① Dock 数字角标 —— 未读（完成的回复没打开过）+ 出错 的会话数，用
+ *   ① Dock 数字角标 —— 完成未读、出错或等待你处理的会话数（每个会话只计一次），用
  *      `navigator.setAppBadge()` 写到应用图标上。Electron 44 的 renderer 有
  *      这套 API（blink::NavigatorBadge → Electron BadgeManager → NSDockTile），
  *      宿主进程碰不到 Dock，所以只能在这一层做。
@@ -31,7 +31,7 @@
  *      只信未读位的话，你正看着跑完的那个会漏掉完成态、直接掉进历史。所以
  *      插件自己记一份：会话从「运行中/卡住」变成「空闲且无错误」时落一笔，
  *      直到你打开/切回它（或它重新跑、报错、消失）才清。只喂给「完成」组，
- *      不混进 Dock 角标的未读计数。
+ *      Dock 角标统计完成未读、出错或等待交互的会话。
  *
  * 事实来源（全部只读，不自己记账，失败除外）：
  *   - `uiSession.sessionStatus` → Map<id, {running, pendingInteraction, completionUnread}>
@@ -351,9 +351,9 @@ window.__ModuleLoader__.load({
     // ── 文案 ────────────────────────────────────────────────────────
     const ZH = {
       title: '未读提醒',
-      desc: 'Dock 图标显示未读数字；侧栏底部列出进行中、卡住和刚完成的会话；侧栏收起后左边缘留一个悬浮球；最近待过的 6 个会话留在历史里。',
+      desc: 'Dock 图标显示需要你注意的会话数；侧栏底部列出进行中、卡住和刚完成的会话；侧栏收起后左边缘留一个悬浮球；最近待过的 6 个会话留在历史里。',
       dock: 'Dock 数字角标',
-      dockHint: '完成的回复没打开过、或这一轮出错，都算一个未读。',
+      dockHint: '完成未读、出错或等待你回答、审批等交互的会话，每个只计一次。',
       dots: '工作区提醒点',
       dotsHint: '点在每个工作区标题行右侧，折叠时也可见。',
       running: '也在运行的会话上显示蓝点',
@@ -397,9 +397,9 @@ window.__ModuleLoader__.load({
 
     const EN = {
       title: 'Unread badge',
-      desc: 'A number on the Dock icon for unopened replies, a task row at the bottom of the sidebar, a floating handle on the left edge once the sidebar collapses, and the last six sessions you visited.',
+      desc: 'A number on the Dock icon for sessions needing your attention, a task row at the bottom of the sidebar, a floating handle on the left edge once the sidebar collapses, and the last six sessions you visited.',
       dock: 'Dock number badge',
-      dockHint: 'An unopened finished reply, or a failed run, counts as one unread.',
+      dockHint: 'Each session with an unread finished reply, a failed run, or a pending interaction counts once.',
       dots: 'Workspace dots',
       dotsHint: 'A dot at the right edge of every Workspace row; visible while collapsed.',
       running: 'Show a blue dot for running sessions',
@@ -459,6 +459,7 @@ window.__ModuleLoader__.load({
     /** apply() 装好之后由设置页调用：偏好变了立刻重算 */
     let refresh = function () {};
     let badgeSupported = false;
+    let sessionStatusWarned = false;
 
     // 任务快照（给侧栏面板的组件用）
     const taskListeners = new Set();
@@ -545,12 +546,21 @@ window.__ModuleLoader__.load({
     }
 
     // ── 核心：重算聚合 + 任务快照 ──────────────────────────────────
+    function warnSessionStatusOnce(operation, error) {
+      if (sessionStatusWarned) return;
+      sessionStatusWarned = true;
+      console.warn('[dsh-unread-badge] uiSession.sessionStatus.' + operation + ' failed; unread status may be incomplete.', error);
+    }
+
     function buildSnapshot(ctx) {
       let list;
       let statuses;
       let workspaces;
       try { list = ctx.sessions.list.getSnapshot(); } catch (error) { list = undefined; }
-      try { statuses = ctx.uiSession.sessionStatus.getSnapshot(); } catch (error) { statuses = undefined; }
+      try { statuses = ctx.uiSession.sessionStatus.getSnapshot(); } catch (error) {
+        statuses = undefined;
+        warnSessionStatusOnce('getSnapshot', error);
+      }
       try { workspaces = ctx.uiWorkspace.workspaces.list.getSnapshot(); } catch (error) { workspaces = undefined; }
 
       const byId = (list && list.byId) || {};
@@ -580,7 +590,7 @@ window.__ModuleLoader__.load({
       const now = Date.now();
       const facts = new Map();
       const tasks = [];
-      let unread = 0;
+      let attention = 0;
 
       for (const sessionId of ids) {
         const summary = byId[sessionId];
@@ -598,6 +608,7 @@ window.__ModuleLoader__.load({
           running: (status && status.running === true) || summary.running === true,
           unread: (status && status.completionUnread === true) || summary.completed === true,
           error: errors.has(sessionId),
+          pending: !!status && status.pendingInteraction != null,
           kind: pendingKind(status),
           finished: false,
         };
@@ -619,7 +630,7 @@ window.__ModuleLoader__.load({
         fact.finished = finished.has(sessionId);
 
         facts.set(sessionId, fact);
-        if (fact.unread || fact.error) unread += 1;
+        if (fact.unread || fact.error || fact.pending) attention += 1;
 
         let state = factState(fact);
         if (state === '') {
@@ -752,7 +763,7 @@ window.__ModuleLoader__.load({
         if (fact.running) bucket.running += 1;
       }
 
-      return { aggregates: next, unread, tasks: buildTasks(tasks, recent) };
+      return { aggregates: next, attention, tasks: buildTasks(tasks, recent) };
     }
 
     function sortTasks(items) {
@@ -878,7 +889,7 @@ window.__ModuleLoader__.load({
         return;
       }
       aggregates = result.aggregates;
-      badgeCount = result.unread;
+      badgeCount = result.attention;
       applyDockBadge(badgeCount);
       publishTasks(result.tasks);
       scheduleDots();
@@ -1409,7 +1420,7 @@ window.__ModuleLoader__.load({
     }
 
     // ── 插件体 ──────────────────────────────────────────────────────
-    const inject = ['sessions', 'uiSession', 'uiWorkspace', 'locale', 'slots'];
+    const inject = ['sessions', 'uiSession', 'uiSession.sessionStatus', 'uiWorkspace', 'locale', 'slots'];
 
     function apply(ctx) {
       disposed = false;
@@ -1440,7 +1451,9 @@ window.__ModuleLoader__.load({
       // 宿主事实：会话状态 + 会话列表 + 工作区归属
       ctx.effect(() => {
         const disposers = [];
-        try { disposers.push(ctx.uiSession.sessionStatus.subscribe(refresh)); } catch (error) { /* 老宿主没有这个 store */ }
+        try { disposers.push(ctx.uiSession.sessionStatus.subscribe(refresh)); } catch (error) {
+          warnSessionStatusOnce('subscribe', error);
+        }
         try { disposers.push(ctx.sessions.list.subscribe(refresh)); } catch (error) { /* 列表不可订阅时靠下面的定时兜底 */ }
         try {
           const workspaceList = ctx.uiWorkspace && ctx.uiWorkspace.workspaces && ctx.uiWorkspace.workspaces.list;

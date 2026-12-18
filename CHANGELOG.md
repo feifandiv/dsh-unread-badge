@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Dock badge counts sessions with any pending interaction (including custom kinds), unread completions, or failures, once per session.
+
 ## 0.3.1 (2026-12-14)
 
 - Done group: a session that just finished now enters **Done** even when the host has already cleared `completionUnread` (the session shown in the main view). The plugin keeps its own "just finished" record in `localStorage` (`dsh-unread-badge:finished`) and clears it on the next visit, a new run, an error, or removal/archiving; it only feeds the Done group, not the Dock badge
