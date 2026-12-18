@@ -200,6 +200,9 @@ flushRaf();
 const dotB2 = rows[1].children.find((c) => c.hasAttribute('data-dsh-unread-dot'));
 assert(dotB2.getAttribute('data-tone') === 'error', 's2 出错后 ws-b 变红');
 assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 2, '出错计入角标 → 2');
+status.update(new Map([...status.getSnapshot(), ['s2', { running: false, completionUnread: true, pendingInteraction: { kind: 'approval' } }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2 && badges.at(-1)[1] === 2, '同一会话出错、未读且待审批，只计一次');
+status.update(new Map([...status.getSnapshot(), ['s2', { running: false, completionUnread: false }]]));
 
 // 打开 s1（retainedBy.mainView 变 1）+ 宿主清掉未读 → 角标回落
 list.update({
@@ -245,7 +248,29 @@ assert(blocked.groups[0].key === 'blocked', '卡住排在分组第一位');
 assert(blocked.groups[0].items[0].title === '出错', '卡住项标题正确');
 
 const state = window.__dshUnreadBadge.state();
-assert(state.badgeCount === 0 && state.errors.length === 0, '调试口状态同步');
+assert(state.badgeCount === 1 && state.errors.length === 0, '待回答计入调试口角标');
+assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 1, '待回答计入 Dock 角标');
+
+status.update(new Map([...status.getSnapshot(), ['s2', { running: true, completionUnread: false, pendingInteraction: { kind: 'approval' } }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 1, '待审批计入角标');
+assert(window.__dshUnreadBadge.tasks().counts.blocked === 1, '待审批仍归入卡住组');
+
+status.update(new Map([...status.getSnapshot(), ['s1', { running: true, completionUnread: false, pendingInteraction: { kind: 'custom-channel' } }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2 && badges.at(-1)[1] === 2, '自定义 kind 也计入角标');
+assert(window.__dshUnreadBadge.state().workspaces.every((ws) => ws.unread === 0), '挂起交互不增加工作区未读数');
+assert(window.__dshUnreadBadge.tasks().counts.blocked === 1 && window.__dshUnreadBadge.tasks().counts.running === 2, '自定义 kind 保持现有任务分组');
+
+status.update(new Map([...status.getSnapshot(), ['s1', { running: true, completionUnread: true, pendingInteraction: { kind: 'custom-channel' } }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2 && badges.at(-1)[1] === 2, '同一会话挂起且未读，只计一次');
+assert(window.__dshUnreadBadge.state().workspaces.find((ws) => ws.key === 'ws-a').unread === 1, '工作区未读数仍反映完成未读');
+
+status.update(new Map([...status.getSnapshot(), ['s1', { running: true, completionUnread: false, pendingInteraction: { kind: 'custom-channel' } }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2, '清除未读后仍有挂起交互，角标不减');
+status.update(new Map([...status.getSnapshot(), ['s2', { running: true, completionUnread: false, pendingInteraction: null }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 1 && badges.at(-1)[1] === 1, '清除待审批后角标减回 1');
+status.update(new Map([...status.getSnapshot(), ['s1', { running: true, completionUnread: false }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 0 && badges.at(-1)[0] === 'clear', '全部挂起交互清除后角标清空');
+assert(window.__dshUnreadBadge.tasks().counts.running === 3, '交互清除后恢复运行组');
 
 // ── 0.3.1 A：跑完先进「完成」，查看后才转历史 ──────────────────────
 // 宿主会清掉主视图那个会话的 completionUnread，所以"跑完"不能只看 unread。
