@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 (2026-12-22)
+
+- Fixed DSH 0.2.2-rc.2+ integration: load `@deepseek-ai/dsh-client-ui-session-status` in the Client manifest and inject `uiSession.sessionStatus`; restores Host-backed completion unread and all pending-interaction kinds, so the Dock number and the top-priority **Blocked** group work again on 0.3.0-rc.4
+- Phantom completion defence: every panel state, Dock unread and Workspace aggregate now requires a real recent/main-view visit; never-visited running, unread, pending or failed sessions do not surface by themselves
+- "Just finished" now requires observed running plus Host completion evidence, or a genuinely watched run with prompt/observation evidence; `updatedAt` is parsed as rc.4's numeric `lastPromptAt` timestamp but is not sufficient on its own outside the main view. Legacy finished records are not migrated (`dsh-unread-badge:finished:v2`)
+- Dock badge writes handle Electron's asynchronous Promise failures, retry on a later recompute and expose `badgeError` in the debug state; both badge APIs are checked during capability detection
+- Tests cover the two-level status-service injection, never-visited unread/running/error/pending, baseline replay, AI Hub status and timestamp changes, real completion, the existing watched-finish behaviour, and Dock retry after rejection
+
 ## 0.3.1 (2026-12-14)
 
 - Done group: a session that just finished now enters **Done** even when the host has already cleared `completionUnread` (the session shown in the main view). The plugin keeps its own "just finished" record in `localStorage` (`dsh-unread-badge:finished`) and clears it on the next visit, a new run, an error, or removal/archiving; it only feeds the Done group, not the Dock badge

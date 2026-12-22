@@ -1,5 +1,5 @@
 /**
- * 未读角标 · client half（0.3.1）
+ * 未读角标 · client half（0.3.2）
  *
  * 同一份事实，五处呈现：
  *
@@ -29,13 +29,14 @@
  *
  *   ⑥ 「刚跑完」 —— 宿主会把正在主视图显示的会话的 `completionUnread` 清掉，
  *      只信未读位的话，你正看着跑完的那个会漏掉完成态、直接掉进历史。所以
- *      插件自己记一份：会话从「运行中/卡住」变成「空闲且无错误」时落一笔，
+ *      插件自己补一份，但只对真正访问过的会话：必须实际观测过 running，并有
+ *      宿主完成未读，或主视图看过运行且具备新内容/运行中打开证据；纯状态重放不算。
  *      直到你打开/切回它（或它重新跑、报错、消失）才清。只喂给「完成」组，
  *      不混进 Dock 角标的未读计数。
  *
  * 事实来源（全部只读，不自己记账，失败除外）：
  *   - `uiSession.sessionStatus` → Map<id, {running, pendingInteraction, completionUnread}>
- *   - `sessions.list`           → 会话行摘要（title / running / retainedBy.mainView / origin）
+ *   - `sessions.list`           → 会话行摘要（title / running / updatedAt / retainedBy.mainView / origin）
  *   - `uiWorkspace.workspaces.list` → 工作区 → 会话 id 的归属与工作区名
  *   - `remote.$on('api-session/error')` → 失败（宿主不保留失败的未读位，只能事件驱动自己记）
  *
@@ -53,7 +54,8 @@ window.__ModuleLoader__.load({
     const NS = 'unreadBadge';
     const PREFS_KEY = 'dsh-unread-badge:prefs';
     const HISTORY_KEY = 'dsh-unread-badge:history';
-    const FINISHED_KEY = 'dsh-unread-badge:finished';
+    // 0.3.1 的数字记录没有足够证据区分真实完成与状态重放；v2 不沿用旧幻影。
+    const FINISHED_KEY = 'dsh-unread-badge:finished:v2';
     const FLOAT_KEY = 'dsh-unread-badge:float-top';
     const STYLE_ID = 'dsh-unread-badge-style';
     const DOT_ATTR = 'data-dsh-unread-dot';
@@ -126,6 +128,9 @@ window.__ModuleLoader__.load({
     }
 
     let history = readHistory();
+    /** 本次运行中真实进入过的会话 + 本地最近历史；运行状态本身不算访问。 */
+    const visitedSessions = new Set(history.map((entry) => entry.id));
+    const visitTimes = new Map(history.map((entry) => [entry.id, entry.at]));
     /** 上一次记录过的"当前会话"，只有真的换到别的会话才写历史。 */
     let lastCurrentId = '';
     /** 历史行被点开时的一次性标记：`rememberVisit` 遇到它先跳过，别把刚移除的又写回来。 */
@@ -140,8 +145,12 @@ window.__ModuleLoader__.load({
     }
 
     function rememberVisit(sessionId) {
-      if (!prefs.history || typeof sessionId !== 'string' || sessionId === '') return;
-      const next = [{ id: sessionId, at: Date.now() }]
+      if (typeof sessionId !== 'string' || sessionId === '') return;
+      const at = Date.now();
+      visitedSessions.add(sessionId);
+      visitTimes.set(sessionId, at);
+      if (!prefs.history) return;
+      const next = [{ id: sessionId, at }]
         .concat(history.filter((entry) => entry.id !== sessionId))
         .slice(0, HISTORY_LIMIT);
       if (sameHistory(next, history)) return;
@@ -446,8 +455,10 @@ window.__ModuleLoader__.load({
     /** sessionId -> 第一次看到它处于该状态的时间，用来显示「跑了多久 / 等了多久」 */
     const runningSince = new Map();
     const blockedSince = new Map();
-    /** sessionId -> 上一次是不是「在跑或在等你」，用来抓「跑完」这一刻 */
-    const lastBusy = new Map();
+    /** sessionId -> 上一次是否确实观测为 running；pending 单独消失不算跑完。 */
+    const lastRunning = new Map();
+    /** sessionId -> 本轮 running 观测；主视图见证可补宿主隐藏 completionUnread 的情况。 */
+    const runEvidence = new Map();
     /** sessionId -> 上一次是不是主视图正在显示，用来抓「从没看过 → 看过」的跃迁 */
     const lastViewed = new Map();
     /** workspaceKey -> { unread, error, running }，给 DOM 层用 */
@@ -459,6 +470,7 @@ window.__ModuleLoader__.load({
     /** apply() 装好之后由设置页调用：偏好变了立刻重算 */
     let refresh = function () {};
     let badgeSupported = false;
+    let badgeError = '';
 
     // 任务快照（给侧栏面板的组件用）
     const taskListeners = new Set();
@@ -507,6 +519,19 @@ window.__ModuleLoader__.load({
 
     function isSubagent(summary) {
       return !!summary && summary.origin === 'subagent';
+    }
+
+    /** rc.4 的 updatedAt 是毫秒数；保留字符串兼容，非法/缺失一律不当新鲜证据。 */
+    function sessionUpdatedAt(summary) {
+      if (!summary) return undefined;
+      if (typeof summary.updatedAt === 'number' && Number.isFinite(summary.updatedAt) && summary.updatedAt > 0) {
+        return summary.updatedAt;
+      }
+      if (typeof summary.updatedAt === 'string' && summary.updatedAt !== '') {
+        const parsed = Date.parse(summary.updatedAt);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      return undefined;
     }
 
     function sessionTitle(summary, sessionId) {
@@ -588,6 +613,26 @@ window.__ModuleLoader__.load({
         if (isSubagent(summary)) continue;
         if (archived.has(sessionId)) continue;
 
+        const updatedAt = sessionUpdatedAt(summary);
+        const viewed = isViewed(summary);
+        if (viewed && !visitedSessions.has(sessionId)) {
+          visitedSessions.add(sessionId);
+          visitTimes.set(sessionId, now);
+        }
+        const visited = visitedSessions.has(sessionId) || viewed;
+        if (!visited) {
+          // 状态、未读和错误都不是访问记录。未碰过的会话不上面板、不计 Dock、
+          // 不聚合工作区圆点，也不留下 busy 基线；真正打开后才从当轮开始观测。
+          if (finished.has(sessionId)) dropFinished(sessionId);
+          runEvidence.delete(sessionId);
+          runningSince.delete(sessionId);
+          blockedSince.delete(sessionId);
+          lastRunning.set(sessionId, false);
+          lastViewed.set(sessionId, false);
+          facts.set(sessionId, { running: false, unread: false, error: false, kind: '', finished: false });
+          continue;
+        }
+
         let status;
         try { status = statuses && typeof statuses.get === 'function' ? statuses.get(sessionId) : undefined; } catch (error) { status = undefined; }
 
@@ -602,19 +647,38 @@ window.__ModuleLoader__.load({
           finished: false,
         };
 
-        // 「刚跑完」自己补一份，而且必须用"上一轮还在跑/在等你、这一轮空闲且没报错"
-        // 来判：只看宿主未读位的话，正在主视图显示的会话跑完时 unread 是 false，
-        // 会被当成什么都没有，直接掉进历史。
         const busy = fact.running || fact.kind !== '';
-        const viewed = isViewed(summary);
+        const wasRunning = lastRunning.get(sessionId) === true;
+        if (fact.running) {
+          const previous = wasRunning ? runEvidence.get(sessionId) : undefined;
+          runEvidence.set(sessionId, {
+            viewed: viewed || (previous !== undefined && previous.viewed === true),
+            observedBeforeVisit: (previous !== undefined && previous.observedBeforeVisit === true)
+              || (viewed && previous !== undefined && previous.viewed !== true),
+            visitAt: visitTimes.get(sessionId) || 0,
+          });
+        }
+
+        // 只有访问记录 + 实际 running 观测还不够：AI Hub / 基线也能制造 busy→idle。
+        // 非查看态只信宿主 completionUnread：updatedAt 是 lastPromptAt，AI Hub 也能推进。
+        // 主视图补记还需本轮运行确实被看过，并有新 prompt 或「已在运行才打开」证据。
+        const evidence = runEvidence.get(sessionId);
+        const visitAt = (evidence && evidence.visitAt) || visitTimes.get(sessionId) || 0;
+        const freshContent = updatedAt !== undefined && visitAt > 0 && updatedAt >= visitAt;
+        const completionEvidence = fact.unread
+          || (evidence !== undefined && evidence.viewed === true
+            && (evidence.observedBeforeVisit === true || freshContent));
         if (finished.has(sessionId)) {
           // 清除只看跃迁和事件，不看"当前处于查看态"：正看着它跑完的会话，
           // 要等你离开再回来才清。
           if (lastViewed.get(sessionId) === false && viewed) dropFinished(sessionId);
           else if (busy || fact.error) dropFinished(sessionId);
         }
-        if (lastBusy.get(sessionId) === true && !busy && !fact.error) markFinished(sessionId, now);
-        lastBusy.set(sessionId, busy);
+        if (wasRunning && !busy && !fact.error && evidence !== undefined && completionEvidence) {
+          markFinished(sessionId, now);
+        }
+        if (!fact.running && wasRunning) runEvidence.delete(sessionId);
+        lastRunning.set(sessionId, fact.running);
         lastViewed.set(sessionId, viewed);
         fact.finished = finished.has(sessionId);
 
@@ -650,7 +714,7 @@ window.__ModuleLoader__.load({
           kind: fact.kind,
           workspace: workspaceNames.get(workspaceOf.get(sessionId) || '') || '',
           since,
-          updatedAt: typeof summary.updatedAt === 'string' ? Date.parse(summary.updatedAt) : undefined,
+          updatedAt,
         });
       }
 
@@ -665,10 +729,13 @@ window.__ModuleLoader__.load({
         if (list && list.phase === 'ready' && (summary === undefined || isSubagent(summary))) dropFinished(sessionId);
       }
       if (list && list.phase === 'ready') {
-        for (const sessionId of Array.from(lastBusy.keys())) {
+        for (const sessionId of Array.from(lastRunning.keys())) {
           if (facts.has(sessionId)) continue;
-          lastBusy.delete(sessionId);
+          lastRunning.delete(sessionId);
           lastViewed.delete(sessionId);
+          runEvidence.delete(sessionId);
+          visitedSessions.delete(sessionId);
+          visitTimes.delete(sessionId);
         }
       }
 
@@ -797,10 +864,20 @@ window.__ModuleLoader__.load({
       if (target === lastBadge) return;
       lastBadge = target;
       try {
-        if (target > 0) void navigator.setAppBadge(target);
-        else void navigator.clearAppBadge();
+        const result = target > 0 ? navigator.setAppBadge(target) : navigator.clearAppBadge();
+        // Electron 返回 Promise；早期窗口/系统角标服务失败时，下一次重算应能重试，
+        // 不能因为已经写了 lastBadge 就永久跳过，也不能留下 unhandled rejection。
+        void Promise.resolve(result).then(() => {
+          if (lastBadge === target) badgeError = '';
+        }, (error) => {
+          if (lastBadge === target) {
+            lastBadge = -1;
+            badgeError = String(error && error.message ? error.message : error);
+          }
+        });
       } catch (error) {
-        /* 不支持就只是没有角标，其余功能照常 */
+        lastBadge = -1;
+        badgeError = String(error && error.message ? error.message : error);
       }
     }
 
@@ -1409,11 +1486,14 @@ window.__ModuleLoader__.load({
     }
 
     // ── 插件体 ──────────────────────────────────────────────────────
-    const inject = ['sessions', 'uiSession', 'uiWorkspace', 'locale', 'slots'];
+    const inject = ['sessions', 'uiSession', 'uiSession.sessionStatus', 'uiWorkspace', 'locale', 'slots'];
 
     function apply(ctx) {
       disposed = false;
-      badgeSupported = typeof navigator !== 'undefined' && typeof navigator.setAppBadge === 'function';
+      badgeSupported = typeof navigator !== 'undefined'
+        && typeof navigator.setAppBadge === 'function'
+        && typeof navigator.clearAppBadge === 'function';
+      badgeError = '';
       refresh = () => recompute(ctx);
 
       // 样式与 DOM 观察
@@ -1517,6 +1597,7 @@ window.__ModuleLoader__.load({
         state: () => ({
           badgeCount,
           badgeSupported,
+          badgeError,
           dock: prefs.dock,
           dots: prefs.dots,
           running: prefs.running,
@@ -1540,7 +1621,7 @@ window.__ModuleLoader__.load({
       // 卸载时把角标和点收干净
       ctx.effect(() => () => {
         disposed = true;
-        try { if (badgeSupported) void navigator.clearAppBadge(); } catch (error) { /* ignore */ }
+        try { if (badgeSupported) void Promise.resolve(navigator.clearAppBadge()).catch(() => {}); } catch (error) { /* ignore */ }
         removeAllDots();
       }, 'dsh-unread-badge: teardown');
     }

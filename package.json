@@ -1,6 +1,6 @@
 {
   "name": "@fanfan4589/dsh-unread-badge",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Unread badge and task radar for DeepSeek Harness: a Dock number badge, a persistent sidebar task row (running / blocked / done with a click-through list), a floating handle while the sidebar is collapsed, and the last six sessions you visited. · 未读角标 + 侧栏任务总览 + 悬浮球 + 历史。",
   "type": "module",
   "license": "MIT",
@@ -17,7 +17,7 @@
     "floating"
   ],
   "engines": {
-    "dsh": ">=0.2.1-rc.1"
+    "dsh": ">=0.2.2-rc.2"
   },
   "exports": {
     ".": "./index.js",
@@ -43,6 +43,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-session-status",
         "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-api-session-controller"
       ]

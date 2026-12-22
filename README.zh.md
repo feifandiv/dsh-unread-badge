@@ -20,7 +20,7 @@
 
 | 需求 | 实现 |
 | --- | --- |
-| 图标上的红色数字 = 未读任务数 | `navigator.setAppBadge(n)`：完成的回复没打开过、或这一轮出错，各算一个未读；全部打开后清空 |
+| 图标上的红色数字 = 未读任务数 | `navigator.setAppBadge(n)`：最近真正访问过的会话中，完成的回复没打开过、或这一轮出错，各算一个未读；全部打开后清空 |
 | 侧栏底部的任务总览 | `sidebar.footer.action` 席位常驻一行：`2 进行 · 1 卡住 · 3 完成`；点开按「卡住 / 失败 / 进行中 / 完成」分组列出会话，点任一行直达对应会话 |
 | 侧栏收起后的悬浮球 | `shell.overlay` 席位上的一个左边缘小把手（只在侧栏收起时出现）：点开就是同一个任务面板，可以上下拖，位置记在本地 |
 | 最近待过的 6 个会话 | 自动记下你最近真正打开过的 6 个会话（不管是从侧栏、从历史、还是从别处跳进去的），存在 `localStorage`，刷新不丢；点开一条就跳过去并移除，也能单独移除或一键清空 |
@@ -37,7 +37,11 @@
 
 「已经看过」沿用宿主的判定：会话在主页显示（`retainedBy.mainView > 0`）或宿主清掉 `completionUnread`。失败没有原生未读位，插件自己记，打开该会话即清；同一会话开始新一轮运行也会清掉上一次的失败标记。
 
-宿主会把**正在主视图显示**的那个会话的 `completionUnread` 清掉，所以"你正看着它跑完"的会话会丢掉完成态、直接掉进历史。为此插件自己记一份「刚跑完」（会话从「运行中/卡住」变成「空闲且无错误」时落一笔），存在 `localStorage`（`dsh-unread-badge:finished`，超过 7 天启动时丢弃），**只喂给「完成」组**——Dock 角标仍只算未读 + 出错。这条记录在下次真正打开/切回它时清（看 `retainedBy.mainView > 0` 的跃迁，所以正看着跑完的会话要等你离开再回来才清），也会在它重新开跑、报错、被删除或归档时清掉。
+**所有提醒都有访问门槛**：只有本地最近历史里、或本次运行中真正打开过的会话，才进入「卡住 / 失败 / 进行中 / 完成」、Dock 计数和工作区聚合。未访问会话即使有 `running`、`completionUnread`、pending 或错误事件，也不会自己冒出来；当前主视图会在当轮先标记为已访问，所以正在看的任务不受影响。
+
+宿主会把**正在主视图显示**的那个会话的 `completionUnread` 清掉，所以"你正看着它跑完"的会话会丢掉完成态、直接掉进历史。为此插件自己补一份「刚跑完」，但不再只凭 busy→idle：必须先实际观测 `running`，非查看态由宿主 `completionUnread` 证实；主视图补记则要求本轮运行确实被看过，并具备访问后新 prompt 的时间证据，或「已经在运行、用户才打开」的连续观测。`updatedAt` 在 rc.4 是毫秒数，取 `max(createdAt, lastPromptAt)`，AI Hub 发 prompt 也会推进，所以它**不是**非查看态的独立完成证据。
+
+补记存在 `localStorage`（0.3.2 起为 `dsh-unread-badge:finished:v2`，超过 7 天启动时丢弃；旧 key 不迁移，避免带上 0.3.1 幻影），**只喂给「完成」组**——Dock 角标仍只算未读 + 出错。这条记录在下次真正打开/切回它时清（看 `retainedBy.mainView > 0` 的跃迁，所以正看着跑完的会话要等你离开再回来才清），也会在它重新开跑、报错、被删除或归档时清掉。
 
 子代理（subagent）会话默认不计入——它们是主对话那一轮的步骤，不是你要做的事；归档会话同样不计入。
 
@@ -103,12 +107,14 @@
 
 ```
 uiSession.sessionStatus      Map<sessionId, {running, pendingInteraction, completionUnread}>
-sessions.list                { ids, byId }  → retainedBy.mainView / origin / running
+sessions.list                { ids, byId }  → retainedBy.mainView / origin / running / updatedAt（毫秒）
 uiWorkspace.workspaces.list  { items: [{ workspaceId, sessionIds }] }  → 会话挂在哪个工作区
 remote.$on('api-session/error')  (sessionId, message)                  → 失败
 retainedBy.mainView > 0      → 当前主视图显示的那个会话，历史就靠它判定
 data-sidebar-scrollport / data-sidebar-toggle  → 侧栏展开还是收起（悬浮球用）
 ```
+
+读取 `ctx.uiSession.sessionStatus` 需要两层注入：Cordis `inject` 含 `uiSession.sessionStatus`，`package.json` 的 `dsh.client.inject` 含 `@deepseek-ai/dsh-client-ui-session-status`（DSH 0.2.2-rc.2 起）。
 
 侧栏没有「工作区标题行」的插槽（`sidebar.*` 里只有会话行那一组），所以圆点是 **DOM 补丁**：靠 `data-row-key` 和 `row.lastElementChild` 定位，插在 hover 动作按钮之前。DSH 改这两个结构时点会消失，但不会报错、不影响任何原生功能。
 
@@ -120,7 +126,7 @@ DSH 桌面版 → 左侧栏 **插件** → 添加插件 → 填目录绝对路�
 /Users/feifan/FEIFAN/08-系统/08DSH插件/dsh-unread-badge
 ```
 
-装完 **⌘R** 刷新窗口。
+装完 **⌘R** 刷新窗口。升级到 0.3.2 时因为 Client manifest 新增状态服务依赖，需**完全退出并重开 DSH**，不要只依赖 HMR。
 
 ## 设置
 
@@ -141,7 +147,7 @@ DevTools（⌘⌥I）控制台：
 
 ```js
 __dshUnreadBadge.state()
-// { badgeCount, badgeSupported, dock, dots, running, panel, float, history, recent, finished, current, errors, workspaces }
+// { badgeCount, badgeSupported, badgeError, dock, dots, running, panel, float, history, recent, finished, current, errors, workspaces }
 __dshUnreadBadge.tasks()     // 面板正在用的快照：{ counts, groups, total }
 __dshUnreadBadge.refresh()   // 立刻重算一次
 __dshUnreadBadge.state().recent   // 历史里的 [{ id, at }]，最前面是最近待过的
@@ -152,6 +158,7 @@ __dshUnreadBadge.clearHistory()   // 清空历史
 ```
 
 - `badgeSupported: false` 表示当前渲染层没有 `navigator.setAppBadge`（例如网页版没安装成 PWA）——角标不可用，圆点照常。
+- `badgeError` 是最近一次 Dock Promise 写入失败；失败会在下一轮重算重试，成功后清空。
 - `workspaces` 里能看到每个工作区当前的 `{unread, error, running}` 计数。
 
 ## 已知边界
@@ -163,7 +170,7 @@ __dshUnreadBadge.clearHistory()   // 清空历史
 - **任务浮层是手算锚点**：侧栏会裁 `overflow`，所以浮层用 `position: fixed` 贴着触发行往上弹，窗口缩放/滚动时重新量一次。极窄窗口下会贴边并收窄到 240px。
 - **悬浮球靠 DOM 记号判断侧栏形态**：`[data-sidebar-scrollport]`（展开）与 `[data-sidebar-toggle]` 量出的竖条宽度。DSH 改侧栏结构时这里要跟着改选择器；判不出来时会当作展开态，悬浮球不出现，其余功能不受影响。
 - **历史是本地记录**：存在 `localStorage`，换浏览器/清缓存会丢；只记会话 id 与「最后待过的时间」，标题永远从宿主实况取。
-- **「刚跑完」这条补记也是本地记录**：存在 `localStorage`（`dsh-unread-badge:finished`），超过 7 天启动时丢弃；清缓存只会丢掉这一层额外的完成态，宿主自己的未读信号照常。
+- **「刚跑完」这条补记也是本地记录**：存在 `localStorage`（`dsh-unread-badge:finished:v2`），超过 7 天启动时丢弃；清缓存只会丢掉这一层额外的完成态，宿主自己的未读信号照常。访问门槛的证据同样只在本机最近历史与本次运行内保存。
 - **相对时间每分钟刷新一次**；会话标题取 `title` → `displayTitle` → 目录名 → 会话 id。
 
 ## 来源与致谢
@@ -179,7 +186,7 @@ __dshUnreadBadge.clearHistory()   // 清空历史
 
 ```sh
 node --check client.js
-node test/smoke.mjs      # 离线冒烟：宿主桩 + 聚合 + 插点 + 角标 + 出错回落 + 任务快照（卡住/进行/完成/历史）+ 跑完先完成再转历史 + 历史 6 条与点开即移除
+node test/smoke.mjs      # 离线冒烟：宿主桩 + 聚合 + 插点 + 角标重试 + 出错回落 + 分组/历史 + 访问门槛 + 基线/AI Hub 反幻影 + 真实完成
 ```
 
 `client.js` 是浏览器可直接加载的模块（`window.__ModuleLoader__.load`），改完刷新页面即生效，没有构建步骤。`index.js` 只是让 bundle 行可解析的空 Host 半边。

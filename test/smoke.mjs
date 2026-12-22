@@ -9,6 +9,7 @@ import vm from 'node:vm';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, '..', 'client.js'), 'utf8');
+const manifest = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8'));
 
 // ── 最小 DOM ──────────────────────────────────────────────────────
 function element(tag) {
@@ -55,12 +56,21 @@ const document = {
 };
 
 const badges = [];
+let rejectBadgeWrites = false;
 const navigator = {
-  setAppBadge(value) { badges.push(['set', value]); },
-  clearAppBadge() { badges.push(['clear']); },
+  setAppBadge(value) {
+    badges.push(['set', value]);
+    return rejectBadgeWrites ? Promise.reject(new Error('模拟 Dock 写入失败')) : Promise.resolve();
+  },
+  clearAppBadge() {
+    badges.push(['clear']);
+    return rejectBadgeWrites ? Promise.reject(new Error('模拟 Dock 清除失败')) : Promise.resolve();
+  },
 };
 
 const storage = new Map();
+// s1 的原生完成未读属于「最近看过」；其它初始会话没有访问记录。
+storage.set('dsh-unread-badge:history', JSON.stringify([{ id: 's1', at: Date.now() }]));
 const registrations = [];
 const rafQueue = [];
 /** 浏览器里 rAF 是下一帧才跑；测试里手动把队列放掉，行为才和真实一致。 */
@@ -170,7 +180,8 @@ function assert(condition, message) {
 const dotA = rows[0].children.find((c) => c.hasAttribute('data-dsh-unread-dot'));
 const dotB = rows[1].children.find((c) => c.hasAttribute('data-dsh-unread-dot'));
 
-assert(mod.inject.join(',') === 'sessions,uiSession,uiWorkspace,locale,slots', 'inject 列表');
+assert(mod.inject.join(',') === 'sessions,uiSession,uiSession.sessionStatus,uiWorkspace,locale,slots', 'inject 列表含独立状态服务');
+assert(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-session-status'), 'Client manifest 加载状态服务包');
 assert(registrations.includes('sidebar.footer.action:unreadBadge'), '注册进侧栏底部 footer.action');
 assert(registrations.includes('shell.overlay:unreadBadge.float'), '注册进 shell.overlay 悬浮层');
 assert(registrations.includes('settings.general.item:unreadBadge'), '注册设置项');
@@ -179,7 +190,28 @@ assert(dotA.getAttribute('data-tone') === 'unread', 'ws-a 是绿色未读点');
 assert(dotB !== undefined && dotB.getAttribute('data-tone') === 'running', 'ws-b 是没有未读时的蓝色运行点');
 assert(badges.length === 1 && badges[0][0] === 'set' && badges[0][1] === 1, 'Dock 角标 = 1（只有 s1 未读）');
 
-// 一次失败：s2 出错 → 红色 + 角标 2
+// 先真正看过 s2，再离开；从历史隐藏不抹掉本次运行里的访问证据。
+list.update({
+  phase: 'ready',
+  ids: ['s1', 's2', 's3'],
+  byId: {
+    s1: { id: 's1', title: '完成未读', running: false, retainedBy: { mainView: 0 } },
+    s2: { id: 's2', title: '出错', running: false, retainedBy: { mainView: 1 } },
+    s3: { id: 's3', title: '在跑', running: true, retainedBy: { mainView: 0 } },
+  },
+});
+list.update({
+  phase: 'ready',
+  ids: ['s1', 's2', 's3'],
+  byId: {
+    s1: { id: 's1', title: '完成未读', running: false, retainedBy: { mainView: 0 } },
+    s2: { id: 's2', title: '出错', running: false, retainedBy: { mainView: 0 } },
+    s3: { id: 's3', title: '在跑', running: true, retainedBy: { mainView: 1 } },
+  },
+});
+window.__dshUnreadBadge.forget('s2');
+
+// 一次失败：已访问的 s2 出错 → 红色 + 角标 2
 errorHandler('s2', '模型调用失败');
 flushRaf();
 const dotB2 = rows[1].children.find((c) => c.hasAttribute('data-dsh-unread-dot'));
@@ -237,7 +269,7 @@ assert(state.badgeCount === 0 && state.errors.length === 0, '调试口状态同�
 list.update({
   phase: 'ready',
   ids: ['s5'],
-  byId: { s5: { id: 's5', title: '刚跑完', running: true, retainedBy: { mainView: 0 } } },
+  byId: { s5: { id: 's5', title: '刚跑完', running: true, updatedAt: Date.now(), retainedBy: { mainView: 1 } } },
 });
 status.update(new Map([['s5', { running: true, completionUnread: false }]]));
 flushRaf();
@@ -246,7 +278,7 @@ assert(window.__dshUnreadBadge.tasks().counts.running === 1, 's5 在跑 → 进�
 list.update({
   phase: 'ready',
   ids: ['s5'],
-  byId: { s5: { id: 's5', title: '刚跑完', running: false, retainedBy: { mainView: 0 } } },
+  byId: { s5: { id: 's5', title: '刚跑完', running: false, updatedAt: Date.now(), retainedBy: { mainView: 0 } } },
 });
 status.update(new Map([['s5', { running: false, completionUnread: false }]]));
 flushRaf();
@@ -254,7 +286,7 @@ const finishedSnap = window.__dshUnreadBadge.tasks();
 const finishedGroup = finishedSnap.groups.find((group) => group.key === 'done');
 assert(finishedSnap.counts.done === 1 && finishedGroup.items[0].id === 's5', '跑完（unread=false）→ 进完成组');
 assert(window.__dshUnreadBadge.state().badgeCount === 0, '「刚跑完」不混进 Dock 角标');
-assert((window.localStorage.getItem('dsh-unread-badge:finished') || '').includes('s5'), '「刚跑完」落盘');
+assert((window.localStorage.getItem('dsh-unread-badge:finished:v2') || '').includes('s5'), '「刚跑完」落盘');
 
 list.update({
   phase: 'ready',
@@ -269,17 +301,32 @@ const openedHistory = afterOpen.groups.find((group) => group.key === 'history');
 assert(openedHistory !== undefined && openedHistory.items.some((item) => item.id === 's5'), '查看后转进历史');
 
 // "正看着它跑完"的会话：先留在完成，离开后再回来才清。
+// 这里故意用旧 updatedAt，并先非查看态观测 running、再打开，覆盖运行中打开证据。
 list.update({
   phase: 'ready',
   ids: ['s6'],
-  byId: { s6: { id: 's6', title: '看着它跑完', running: true, retainedBy: { mainView: 1 } } },
+  byId: { s6: { id: 's6', title: '看着它跑完', running: false, updatedAt: 1000, retainedBy: { mainView: 1 } } },
+});
+status.update(new Map([['s6', { running: false, completionUnread: false }]]));
+flushRaf();
+list.update({
+  phase: 'ready',
+  ids: ['s6'],
+  byId: { s6: { id: 's6', title: '看着它跑完', running: true, updatedAt: 1000, retainedBy: { mainView: 0 } } },
 });
 status.update(new Map([['s6', { running: true, completionUnread: false }]]));
 flushRaf();
 list.update({
   phase: 'ready',
   ids: ['s6'],
-  byId: { s6: { id: 's6', title: '看着它跑完', running: false, retainedBy: { mainView: 1 } } },
+  byId: { s6: { id: 's6', title: '看着它跑完', running: true, updatedAt: 1000, retainedBy: { mainView: 1 } } },
+});
+status.update(new Map([['s6', { running: true, completionUnread: false }]]));
+flushRaf();
+list.update({
+  phase: 'ready',
+  ids: ['s6'],
+  byId: { s6: { id: 's6', title: '看着它跑完', running: false, updatedAt: 1000, retainedBy: { mainView: 1 } } },
 });
 status.update(new Map([['s6', { running: false, completionUnread: false }]]));
 flushRaf();
@@ -311,7 +358,7 @@ function finishS7() {
   list.update({
     phase: 'ready',
     ids: ['s7'],
-    byId: { s7: { id: 's7', title: '再跑一次', running: false, retainedBy: { mainView: 0 } } },
+    byId: { s7: { id: 's7', title: '再跑一次', running: false, updatedAt: Date.now(), retainedBy: { mainView: 0 } } },
   });
   status.update(new Map([['s7', { running: false, completionUnread: false }]]));
   flushRaf();
@@ -319,7 +366,7 @@ function finishS7() {
 list.update({
   phase: 'ready',
   ids: ['s7'],
-  byId: { s7: { id: 's7', title: '再跑一次', running: true, retainedBy: { mainView: 0 } } },
+  byId: { s7: { id: 's7', title: '再跑一次', running: true, updatedAt: Date.now(), retainedBy: { mainView: 1 } } },
 });
 status.update(new Map([['s7', { running: true, completionUnread: false }]]));
 flushRaf();
@@ -329,7 +376,7 @@ assert(window.__dshUnreadBadge.tasks().counts.done === 1, 's7 跑完 → 完成'
 list.update({
   phase: 'ready',
   ids: ['s7'],
-  byId: { s7: { id: 's7', title: '再跑一次', running: true, retainedBy: { mainView: 0 } } },
+  byId: { s7: { id: 's7', title: '再跑一次', running: true, updatedAt: Date.now(), retainedBy: { mainView: 0 } } },
 });
 status.update(new Map([['s7', { running: true, completionUnread: false }]]));
 flushRaf();
@@ -380,5 +427,110 @@ visitHistory(5);
 visitHistory(6);
 const restored = window.__dshUnreadBadge.state().recent;
 assert(restored[0].id === 'h6' && restored.length === 6, '切到别的会话后恢复正常记录');
+
+// ── 0.3.2 A：synthetic finished 不能被状态重放 / AI Hub 伪造 ────────
+function setOnlySession(id, options) {
+  list.update({
+    phase: 'ready',
+    ids: [id],
+    byId: {
+      [id]: {
+        id,
+        title: id,
+        running: options.summaryRunning,
+        updatedAt: options.updatedAt,
+        retainedBy: { mainView: options.viewed ? 1 : 0 },
+      },
+    },
+  });
+  status.update(options.statusRunning === undefined ? new Map() : new Map([
+    [id, {
+      running: options.statusRunning,
+      pendingInteraction: options.pendingKind ? { kind: options.pendingKind } : undefined,
+      completionUnread: options.unread === true,
+      completionFailed: false,
+    }],
+  ]));
+  flushRaf();
+}
+function hasSyntheticFinish(id) {
+  return window.__dshUnreadBadge.state().finished.some((entry) => entry.id === id);
+}
+
+// 从未访问：即使看到 running→idle，也不能凭这一跳变冒成「刚跑完」。
+setOnlySession('never-visited', { summaryRunning: true, statusRunning: true, updatedAt: 1000, viewed: false });
+setOnlySession('never-visited', { summaryRunning: false, statusRunning: false, updatedAt: 1000, viewed: false });
+assert(window.__dshUnreadBadge.tasks().counts.done === 0 && !hasSyntheticFinish('never-visited'),
+  '从未访问：busy→idle 不产生完成幻影');
+
+// 先真正访问，再离开。列表基线重放一个旧 running，内容时间仍停在很久以前。
+setOnlySession('baseline-replay', { summaryRunning: false, statusRunning: false, updatedAt: 1000, viewed: true });
+setOnlySession('baseline-replay', { summaryRunning: false, statusRunning: false, updatedAt: 1000, viewed: false });
+setOnlySession('baseline-replay', { summaryRunning: true, statusRunning: undefined, updatedAt: 1000, viewed: false });
+setOnlySession('baseline-replay', { summaryRunning: false, statusRunning: undefined, updatedAt: 1000, viewed: false });
+assert(window.__dshUnreadBadge.tasks().counts.done === 0 && !hasSyntheticFinish('baseline-replay'),
+  '历史基线重放：旧 updatedAt 不产生完成幻影');
+
+// AI Hub 只改状态；即使它推进 lastPromptAt，非查看态没有完成未读也不能算跑完。
+setOnlySession('ai-hub-status', { summaryRunning: false, statusRunning: false, updatedAt: 1000, viewed: true });
+setOnlySession('ai-hub-status', { summaryRunning: false, statusRunning: false, updatedAt: 1000, viewed: false });
+const hubUpdatedAt = Date.now();
+setOnlySession('ai-hub-status', { summaryRunning: false, statusRunning: true, updatedAt: hubUpdatedAt, viewed: false });
+setOnlySession('ai-hub-status', { summaryRunning: false, statusRunning: false, updatedAt: hubUpdatedAt, viewed: false });
+assert(window.__dshUnreadBadge.tasks().counts.done === 0 && !hasSyntheticFinish('ai-hub-status'),
+  'AI Hub 状态 + updatedAt 变化：非查看态仍不产生完成幻影');
+
+// 当前页原地出现旧 running 也不算；打开一个已经在跑的会话才属于运行见证。
+setOnlySession('ai-hub-viewed', { summaryRunning: false, statusRunning: false, updatedAt: 1000, viewed: true });
+setOnlySession('ai-hub-viewed', { summaryRunning: false, statusRunning: true, updatedAt: 1000, viewed: true });
+setOnlySession('ai-hub-viewed', { summaryRunning: false, statusRunning: false, updatedAt: 1000, viewed: true });
+assert(window.__dshUnreadBadge.tasks().counts.done === 0 && !hasSyntheticFinish('ai-hub-viewed'),
+  '当前页 AI Hub 纯状态闪变：不产生完成幻影');
+
+// 真正跑完由宿主 completionUnread 证实，访问 + running 观测后补记并进入完成。
+setOnlySession('real-finish', { summaryRunning: false, statusRunning: false, updatedAt: 1000, viewed: true });
+setOnlySession('real-finish', { summaryRunning: false, statusRunning: false, updatedAt: 1000, viewed: false });
+const realUpdatedAt = Date.now();
+setOnlySession('real-finish', { summaryRunning: true, statusRunning: true, updatedAt: realUpdatedAt, viewed: false });
+setOnlySession('real-finish', { summaryRunning: false, statusRunning: false, unread: true, updatedAt: realUpdatedAt, viewed: false });
+assert(window.__dshUnreadBadge.tasks().counts.done === 1 && hasSyntheticFinish('real-finish'),
+  '真实跑完：访问 + running 观测 + 完成未读 → 完成');
+
+// 未访问时，三种宿主信号都不能上面板或计 Dock；访问后才按宿主已读语义恢复。
+errorHandler('never-signals', '模拟失败');
+setOnlySession('never-signals', { summaryRunning: true, statusRunning: true, unread: true, updatedAt: realUpdatedAt, viewed: false });
+assert(window.__dshUnreadBadge.tasks().total === 0 && window.__dshUnreadBadge.state().badgeCount === 0,
+  '未访问：unread/running/error 均不上面板且不计 Dock');
+assert(window.__dshUnreadBadge.state().workspaces.every((bucket) => bucket.unread === 0 && bucket.running === 0 && bucket.error === 0),
+  '未访问：工作区聚合也保持为零');
+setOnlySession('never-signals', { summaryRunning: true, statusRunning: true, unread: true, updatedAt: realUpdatedAt, viewed: true });
+assert(window.__dshUnreadBadge.tasks().counts.running === 1 && window.__dshUnreadBadge.state().badgeCount === 1,
+  '访问后：running 与完成未读恢复，失败按打开即清语义消除');
+setOnlySession('never-signals', { summaryRunning: false, statusRunning: false, unread: false, updatedAt: realUpdatedAt, viewed: false });
+errorHandler('never-signals', '访问后的真实失败');
+flushRaf();
+assert(window.__dshUnreadBadge.tasks().counts.failed === 1 && window.__dshUnreadBadge.state().badgeCount === 1,
+  '访问后：新的失败重新进入失败组并计 Dock');
+
+setOnlySession('never-blocked', { summaryRunning: true, statusRunning: true, pendingKind: 'question', updatedAt: realUpdatedAt, viewed: false });
+assert(window.__dshUnreadBadge.tasks().total === 0 && window.__dshUnreadBadge.state().badgeCount === 0,
+  '未访问：pendingInteraction 也不进入卡住组');
+setOnlySession('never-blocked', { summaryRunning: true, statusRunning: true, pendingKind: 'question', updatedAt: realUpdatedAt, viewed: true });
+assert(window.__dshUnreadBadge.tasks().counts.blocked === 1 && window.__dshUnreadBadge.tasks().groups[0].key === 'blocked',
+  '访问后：pendingInteraction 恢复为置顶卡住组');
+
+// ── 0.3.2 B：Electron Promise 失败不能永久卡住 lastBadge ───────────
+setOnlySession('dock-retry', { summaryRunning: false, statusRunning: false, unread: false, updatedAt: realUpdatedAt, viewed: true });
+rejectBadgeWrites = true;
+setOnlySession('dock-retry', { summaryRunning: false, statusRunning: false, unread: true, updatedAt: realUpdatedAt, viewed: false });
+assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 1, 'Dock 失败前尝试写入数字 1');
+await Promise.resolve();
+await Promise.resolve();
+assert(window.__dshUnreadBadge.state().badgeError.includes('模拟 Dock 写入失败'), 'Dock Promise 失败被记录而非未处理');
+rejectBadgeWrites = false;
+window.__dshUnreadBadge.refresh();
+assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 1, 'Dock 下一次重算会重试相同数字');
+await Promise.resolve();
+assert(window.__dshUnreadBadge.state().badgeError === '', 'Dock 重试成功后清掉错误');
 
 console.log('\nstate =', JSON.stringify(window.__dshUnreadBadge.state()));
