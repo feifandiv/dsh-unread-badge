@@ -93,8 +93,14 @@ const window = {
 };
 
 let loaded = null;
+const warnings = [];
 const sandbox = {
-  window, document, navigator, console,
+  window, document, navigator,
+  console: {
+    log: console.log,
+    error: console.error,
+    warn: (...args) => warnings.push(args),
+  },
   MutationObserver: class { observe() {} disconnect() {} },
   requestAnimationFrame: window.requestAnimationFrame,
   setInterval: window.setInterval,
@@ -121,6 +127,8 @@ function store(initial) {
 }
 
 const status = store(new Map());
+let readingReady = true;
+status.readingReady = { getSnapshot: () => readingReady };
 const list = store({
   phase: 'ready',
   ids: ['s1', 's2', 's3'],
@@ -217,6 +225,14 @@ flushRaf();
 const dotB2 = rows[1].children.find((c) => c.hasAttribute('data-dsh-unread-dot'));
 assert(dotB2.getAttribute('data-tone') === 'error', 's2 出错后 ws-b 变红');
 assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 2, '出错计入角标 → 2');
+status.update(new Map([...status.getSnapshot(), ['s2', {
+  running: false,
+  completionUnread: true,
+  pendingInteraction: { kind: 'approval' },
+}]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2 && badges.at(-1)[1] === 2,
+  '同一会话出错、完成未读且待审批，Dock 只计一次');
+status.update(new Map([...status.getSnapshot(), ['s2', { running: false, completionUnread: false }]]));
 
 // 打开 s1（retainedBy.mainView 变 1）+ 宿主清掉未读 → 角标回落
 list.update({
@@ -262,7 +278,49 @@ assert(blocked.groups[0].key === 'blocked', '卡住排在分组第一位');
 assert(blocked.groups[0].items[0].title === '出错', '卡住项标题正确');
 
 const state = window.__dshUnreadBadge.state();
-assert(state.badgeCount === 0 && state.errors.length === 0, '调试口状态同步');
+assert(state.badgeCount === 1 && state.errors.length === 0, '待回答计入 Dock 与调试状态');
+assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 1, '待回答计入 Dock 角标');
+
+status.update(new Map([...status.getSnapshot(), ['s2', {
+  running: true, completionUnread: false, pendingInteraction: { kind: 'approval' },
+}]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 1
+  && window.__dshUnreadBadge.tasks().counts.blocked === 1, '待审批计入 Dock，分组映射不变');
+status.update(new Map([...status.getSnapshot(), ['s2', {
+  running: true, completionUnread: false, pendingInteraction: { kind: 'plan-review' },
+}]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 1
+  && window.__dshUnreadBadge.tasks().counts.blocked === 1, '计划确认计入 Dock，分组映射不变');
+
+status.update(new Map([...status.getSnapshot(), ['s1', {
+  running: true, completionUnread: false, pendingInteraction: { kind: 'custom-channel' },
+}]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2 && badges.at(-1)[1] === 2,
+  '自定义 pending kind 也计入 Dock');
+assert(window.__dshUnreadBadge.tasks().counts.blocked === 1
+  && window.__dshUnreadBadge.tasks().counts.running === 2, '自定义 kind 不改变现有任务分组');
+assert(window.__dshUnreadBadge.state().workspaces.every((bucket) => bucket.unread === 0),
+  'pending 不增加 workspaces[].unread');
+
+status.update(new Map([...status.getSnapshot(), ['s1', {
+  running: true, completionUnread: true, pendingInteraction: { kind: 'custom-channel' },
+}]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2 && badges.at(-1)[1] === 2,
+  '同一会话 pending + 完成未读仍只计一次');
+assert(window.__dshUnreadBadge.state().workspaces.find((bucket) => bucket.key === 'ws-a').unread === 1,
+  'workspaces[].unread 仍只表示完成未读');
+status.update(new Map([...status.getSnapshot(), ['s1', {
+  running: true, completionUnread: false, pendingInteraction: { kind: 'custom-channel' },
+}]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 2, '清掉完成未读后 pending 仍计数');
+status.update(new Map([...status.getSnapshot(), ['s2', {
+  running: true, completionUnread: false, pendingInteraction: null,
+}]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 1, '清掉一个 pending 后 Dock 减一');
+status.update(new Map([...status.getSnapshot(), ['s1', { running: true, completionUnread: false }]]));
+assert(window.__dshUnreadBadge.state().badgeCount === 0 && badges.at(-1)[0] === 'clear',
+  '全部 pending 清除后 Dock 清空');
+assert(window.__dshUnreadBadge.tasks().counts.running === 3, 'pending 清除后恢复运行组');
 
 // ── 0.3.1 A：跑完先进「完成」，查看后才转历史 ──────────────────────
 // 宿主会清掉主视图那个会话的 completionUnread，所以"跑完"不能只看 unread。
@@ -448,7 +506,7 @@ function setOnlySession(id, options) {
       running: options.statusRunning,
       pendingInteraction: options.pendingKind ? { kind: options.pendingKind } : undefined,
       completionUnread: options.unread === true,
-      completionFailed: false,
+      completionFailed: options.failed === true,
     }],
   ]));
   flushRaf();
@@ -496,6 +554,95 @@ setOnlySession('real-finish', { summaryRunning: false, statusRunning: false, unr
 assert(window.__dshUnreadBadge.tasks().counts.done === 1 && hasSyntheticFinish('real-finish'),
   '真实跑完：访问 + running 观测 + 完成未读 → 完成');
 
+// ── 0.4.0 A：未访问自动任务只认 Host 完成未读的新跃迁 ─────────────
+setOnlySession('scheduled-history', {
+  summaryRunning: false, statusRunning: false, unread: true, updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.tasks().total === 0 && window.__dshUnreadBadge.state().badgeCount === 0,
+  '未访问首轮历史 completionUnread=true 仍隐藏');
+
+// 快速任务即使没有被轮询到 running，也能以阅读基线就绪后的 false→true 证实。
+setOnlySession('scheduled-fast', {
+  summaryRunning: false, statusRunning: false, unread: false, updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.state().badgeCount === 0, '自动任务未读=false 先建立基线，不展示');
+setOnlySession('scheduled-fast', {
+  summaryRunning: false, statusRunning: false, unread: true, updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.tasks().counts.done === 1
+  && window.__dshUnreadBadge.tasks().groups.find((group) => group.key === 'done').items[0].id === 'scheduled-fast',
+  '未访问自动任务的新 completionUnread 进入完成组');
+assert(window.__dshUnreadBadge.state().badgeCount === 1, '同一自动完成计入 Dock 一次');
+assert(window.__dshUnreadBadge.state().workspaces.find((bucket) => bucket.key === '').unread === 1,
+  '自动完成只增加工作区完成未读');
+setOnlySession('scheduled-fast', {
+  summaryRunning: false, statusRunning: false, unread: true, updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.state().badgeCount === 1
+  && window.__dshUnreadBadge.tasks().counts.done === 1, '持续未读保持一次，不重复计数');
+setOnlySession('scheduled-fast', {
+  summaryRunning: false, statusRunning: false, unread: false, updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.state().badgeCount === 0
+  && window.__dshUnreadBadge.tasks().total === 0, 'Host 清除自动完成未读后提醒消失');
+
+setOnlySession('scheduled-running', {
+  summaryRunning: true, statusRunning: true, unread: false, updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.tasks().total === 0 && window.__dshUnreadBadge.state().badgeCount === 0,
+  '未访问自动任务 running 本身仍不展示');
+setOnlySession('scheduled-running', {
+  summaryRunning: false, statusRunning: false, unread: true, updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.tasks().counts.done === 1
+  && window.__dshUnreadBadge.state().badgeCount === 1, 'running→Host 完成未读也进入完成提醒');
+
+// 阅读流断开/重连时的首份基线只建仓，不能把旧完成重新当成新跃迁。
+readingReady = false;
+setOnlySession('scheduled-reconnect', {
+  summaryRunning: false, statusRunning: false, unread: false, updatedAt: realUpdatedAt, viewed: false,
+});
+setOnlySession('scheduled-reconnect', {
+  summaryRunning: false, statusRunning: false, unread: true, updatedAt: realUpdatedAt, viewed: false,
+});
+readingReady = true;
+window.__dshUnreadBadge.refresh();
+assert(window.__dshUnreadBadge.state().badgeCount === 0
+  && window.__dshUnreadBadge.tasks().total === 0, 'readingReady 重连基线不产生历史幻影');
+setOnlySession('scheduled-reconnect', {
+  summaryRunning: false, statusRunning: false, unread: false, updatedAt: realUpdatedAt, viewed: false,
+});
+setOnlySession('scheduled-reconnect', {
+  summaryRunning: false, statusRunning: false, unread: true, updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.state().badgeCount === 1, '重连基线之后的新完成仍可提醒');
+
+setOnlySession('scheduled-pending', {
+  summaryRunning: true, statusRunning: true, pendingKind: 'question', unread: false,
+  updatedAt: realUpdatedAt, viewed: false,
+});
+setOnlySession('scheduled-pending', {
+  summaryRunning: false, statusRunning: false, pendingKind: 'question', unread: true,
+  updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.state().badgeCount === 0
+  && window.__dshUnreadBadge.tasks().total === 0, '自动完成例外不顺便放行未访问 pending');
+setOnlySession('scheduled-pending', {
+  summaryRunning: false, statusRunning: false, unread: true, updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.state().badgeCount === 0,
+  'pending 期间的 unread 不在稍后清空时补冒');
+
+setOnlySession('scheduled-failed', {
+  summaryRunning: true, statusRunning: true, unread: false, updatedAt: realUpdatedAt, viewed: false,
+});
+setOnlySession('scheduled-failed', {
+  summaryRunning: false, statusRunning: false, unread: true, failed: true,
+  updatedAt: realUpdatedAt, viewed: false,
+});
+assert(window.__dshUnreadBadge.state().badgeCount === 0
+  && window.__dshUnreadBadge.tasks().total === 0, '自动完成例外不顺便放行未访问失败');
+
 // 未访问时，三种宿主信号都不能上面板或计 Dock；访问后才按宿主已读语义恢复。
 errorHandler('never-signals', '模拟失败');
 setOnlySession('never-signals', { summaryRunning: true, statusRunning: true, unread: true, updatedAt: realUpdatedAt, viewed: false });
@@ -532,5 +679,64 @@ window.__dshUnreadBadge.refresh();
 assert(badges.at(-1)[0] === 'set' && badges.at(-1)[1] === 1, 'Dock 下一次重算会重试相同数字');
 await Promise.resolve();
 assert(window.__dshUnreadBadge.state().badgeError === '', 'Dock 重试成功后清掉错误');
+
+// ── 0.4.0 A：刷新/重启后的既有自动完成基线仍保守隐藏 ──────────────
+setOnlySession('restart-auto', {
+  summaryRunning: false, statusRunning: false, unread: true, updatedAt: realUpdatedAt, viewed: false,
+});
+const restartedMod = loaded.factory((name) => (name === 'react' ? React : {}));
+restartedMod.apply(ctx);
+assert(window.__dshUnreadBadge.state().badgeCount === 0
+  && window.__dshUnreadBadge.tasks().total === 0,
+  '新插件运行不回放重启前已存在的未访问自动完成');
+
+// ── 0.4.0 C：状态读取/订阅失败可见、限频、自动重试并恢复 ────────────
+assert(warnings.length === 0, '正常读取和订阅时没有状态服务告警');
+for (const operation of ['getSnapshot', 'subscribe']) {
+  const failingMod = loaded.factory((name) => (name === 'react' ? React : {}));
+  const failure = new Error('模拟 sessionStatus ' + operation + ' 失败');
+  const disposers = [];
+  let failRead = operation === 'getSnapshot';
+  let failSubscribe = operation === 'subscribe';
+  let subscribeAttempts = 0;
+  warnings.length = 0;
+  const failingStatus = {
+    getSnapshot() {
+      if (failRead) throw failure;
+      return status.getSnapshot();
+    },
+    subscribe(listener) {
+      subscribeAttempts += 1;
+      if (failSubscribe) throw failure;
+      return status.subscribe(listener);
+    },
+    readingReady: { getSnapshot: () => readingReady },
+  };
+  failingMod.apply({
+    ...ctx,
+    uiSession: { sessionStatus: failingStatus },
+    effect(fn) { const dispose = fn(); disposers.push(dispose); return dispose; },
+  });
+  assert(window.__dshUnreadBadge.state().statusError.includes(operation),
+    operation + ' 失败进入调试 statusError');
+  assert(window.__dshUnreadBadge.tasks().statusError.includes(operation),
+    operation + ' 失败进入设置/面板可见快照');
+  assert(warnings.length === 1 && warnings[0][0].includes('uiSession.sessionStatus.' + operation)
+    && warnings[0][1] === failure, operation + ' 首次失败 console.warn 一次并保留原异常');
+  window.__dshUnreadBadge.refresh();
+  window.__dshUnreadBadge.refresh();
+  assert(warnings.length === 1, operation + ' 连续失败不按 2.5 秒轮询刷屏');
+
+  failRead = false;
+  failSubscribe = false;
+  window.__dshUnreadBadge.refresh();
+  assert(window.__dshUnreadBadge.state().statusError === ''
+    && window.__dshUnreadBadge.tasks().statusError === '', operation + ' 恢复后清除可见与调试错误');
+  if (operation === 'subscribe') {
+    assert(subscribeAttempts >= 2, 'subscribe 失败会在后续重算自动重试');
+  }
+  for (const dispose of disposers.reverse()) if (typeof dispose === 'function') dispose();
+  flushRaf();
+}
 
 console.log('\nstate =', JSON.stringify(window.__dshUnreadBadge.state()));

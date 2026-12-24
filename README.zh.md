@@ -20,7 +20,7 @@
 
 | 需求 | 实现 |
 | --- | --- |
-| 图标上的红色数字 = 未读任务数 | `navigator.setAppBadge(n)`：最近真正访问过的会话中，完成的回复没打开过、或这一轮出错，各算一个未读；全部打开后清空 |
+| 图标上的红色数字 = 需要你注意的会话数 | `navigator.setAppBadge(n)`：完成未读、出错或存在任意挂起交互（待回答、待审批、待确认计划等）的会话，每个只计一次；挂起交互持续计数，直到宿主清除 |
 | 侧栏底部的任务总览 | `sidebar.footer.action` 席位常驻一行：`2 进行 · 1 卡住 · 3 完成`；点开按「卡住 / 失败 / 进行中 / 完成」分组列出会话，点任一行直达对应会话 |
 | 侧栏收起后的悬浮球 | `shell.overlay` 席位上的一个左边缘小把手（只在侧栏收起时出现）：点开就是同一个任务面板，可以上下拖，位置记在本地 |
 | 最近待过的 6 个会话 | 自动记下你最近真正打开过的 6 个会话（不管是从侧栏、从历史、还是从别处跳进去的），存在 `localStorage`，刷新不丢；点开一条就跳过去并移除，也能单独移除或一键清空 |
@@ -37,11 +37,15 @@
 
 「已经看过」沿用宿主的判定：会话在主页显示（`retainedBy.mainView > 0`）或宿主清掉 `completionUnread`。失败没有原生未读位，插件自己记，打开该会话即清；同一会话开始新一轮运行也会清掉上一次的失败标记。
 
-**所有提醒都有访问门槛**：只有本地最近历史里、或本次运行中真正打开过的会话，才进入「卡住 / 失败 / 进行中 / 完成」、Dock 计数和工作区聚合。未访问会话即使有 `running`、`completionUnread`、pending 或错误事件，也不会自己冒出来；当前主视图会在当轮先标记为已访问，所以正在看的任务不受影响。
+**提醒通常都有访问门槛**：只有本地最近历史里、或本次运行中真正打开过的会话，才进入「卡住 / 失败 / 进行中 / 完成」、Dock 计数和工作区聚合。未访问会话即使有 `running`、pending 或错误事件，也不会自己冒出来；当前主视图会在当轮先标记为已访问，所以正在看的任务不受影响。
 
-宿主会把**正在主视图显示**的那个会话的 `completionUnread` 清掉，所以"你正看着它跑完"的会话会丢掉完成态、直接掉进历史。为此插件自己补一份「刚跑完」，但不再只凭 busy→idle：必须先实际观测 `running`，非查看态由宿主 `completionUnread` 证实；主视图补记则要求本轮运行确实被看过，并具备访问后新 prompt 的时间证据，或「已经在运行、用户才打开」的连续观测。`updatedAt` 在 rc.4 是毫秒数，取 `max(createdAt, lastPromptAt)`，AI Hub 发 prompt 也会推进，所以它**不是**非查看态的独立完成证据。
+定时任务等自动工作有一条窄例外，因为 DSH 0.3.0-rc.5 没有 scheduler `origin`（`SessionOrigin` 只有 `subagent | side | rewind`）。宿主阅读流 ready 后，未访问会话必须先被观测到 `completionUnread=false`，随后进入「空闲、无 pending、非失败且 `completionUnread=true`」，插件才只把这条新的 Host 完成未读放进「完成」、Dock 和工作区 unread。启动或阅读流重连后的首份快照只建立基线，因此历史未读和 AI Hub 纯状态变化不能制造幻影；`updatedAt` 本身永远不算证据。
 
-补记存在 `localStorage`（0.3.2 起为 `dsh-unread-badge:finished:v2`，超过 7 天启动时丢弃；旧 key 不迁移，避免带上 0.3.1 幻影），**只喂给「完成」组**——Dock 角标仍只算未读 + 出错。这条记录在下次真正打开/切回它时清（看 `retainedBy.mainView > 0` 的跃迁，所以正看着跑完的会话要等你离开再回来才清），也会在它重新开跑、报错、被删除或归档时清掉。
+这份证据刻意只存内存。页面刷新前已经存在的自动完成会被当作旧基线继续隐藏，而不是冒险回放历史；之后的新完成仍可提醒。Host 重启也会清掉 DSH 自己的内存阅读记录，重启前的结果不会在那里保留。任何情况下，未访问的 running、pending、失败都继续隐藏。
+
+宿主会把**正在主视图显示**的那个会话的 `completionUnread` 清掉，所以"你正看着它跑完"的会话会丢掉完成态、直接掉进历史。为此插件自己补一份「刚跑完」，但不再只凭 busy→idle：必须先实际观测 `running`，非查看态由宿主 `completionUnread` 证实；主视图补记则要求本轮运行确实被看过，并具备访问后新 prompt 的时间证据，或「已经在运行、用户才打开」的连续观测。`updatedAt` 在 DSH 0.3.0-rc.5 是毫秒数，取 `max(createdAt, lastPromptAt)`，AI Hub 发 prompt 也会推进，所以它**不是**非查看态的独立完成证据。
+
+补记存在 `localStorage`（0.3.2 起为 `dsh-unread-badge:finished:v2`，超过 7 天启动时丢弃；旧 key 不迁移，避免带上 0.3.1 幻影），**只喂给「完成」组**，本身不会给 Dock 加数字。Dock 另外统计 Host 完成未读、失败和任意 `pendingInteraction != null`，同一会话只计一次。这条补记在下次真正打开/切回它时清（看 `retainedBy.mainView > 0` 的跃迁，所以正看着跑完的会话要等你离开再回来才清），也会在它重新开跑、报错、被删除或归档时清掉。
 
 子代理（subagent）会话默认不计入——它们是主对话那一轮的步骤，不是你要做的事；归档会话同样不计入。
 
@@ -78,6 +82,7 @@
 
 - 点任一行 → `uiWorkspace.openSession(id)` 进对应会话，浮层自动关闭；点外面或按 `Esc` 也关。
 - 每行显示：状态点、会话标题（超长省略）、卡住原因与工作区名、相对时间（跑了/等了多久）。
+- 自定义 pending kind 也计 Dock，但不改变现有任务分组的 kind 映射。pending 不增加工作区 `unread`，那个字段仍只表示完成未读。
 - **历史**：点某一行会跳过去，**并把这一条从历史移除**；每行右侧的 `×` 一直可见，点它只移除这一条；分组标题右侧的「清空」一次清掉全部。移除或清空后不会立刻把当前会话又写回来，等你切到别的会话才重新开始记。
 - 侧栏收成 56px 图标条时只剩图标和「需要你的条数」（卡住 + 失败 + 完成）。
 - 每组最多列 30 条，多的显示「还有 N 条」。
@@ -106,7 +111,8 @@
 ## 数据从哪来
 
 ```
-uiSession.sessionStatus      Map<sessionId, {running, pendingInteraction, completionUnread}>
+uiSession.sessionStatus      Map<sessionId, {running, pendingInteraction, completionUnread, completionFailed}>
+                             + readingReady（Host 阅读基线是否已到达）
 sessions.list                { ids, byId }  → retainedBy.mainView / origin / running / updatedAt（毫秒）
 uiWorkspace.workspaces.list  { items: [{ workspaceId, sessionIds }] }  → 会话挂在哪个工作区
 remote.$on('api-session/error')  (sessionId, message)                  → 失败
@@ -126,7 +132,7 @@ DSH 桌面版 → 左侧栏 **插件** → 添加插件 → 填目录绝对路�
 /Users/feifan/FEIFAN/08-系统/08DSH插件/dsh-unread-badge
 ```
 
-装完 **⌘R** 刷新窗口。升级到 0.3.2 时因为 Client manifest 新增状态服务依赖，需**完全退出并重开 DSH**，不要只依赖 HMR。
+装完 **⌘R** 刷新窗口。升级到 0.3.2 时因为 Client manifest 新增状态服务依赖，需**完全退出并重开 DSH**，不要只依赖 HMR。从 0.3.2 升到 0.4.0 没有新增 manifest 依赖，重装/更新本地 bundle 后 **⌘R** 刷新即可，这个版本本身不要求完全重启 DSH。
 
 ## 设置
 
@@ -147,7 +153,7 @@ DevTools（⌘⌥I）控制台：
 
 ```js
 __dshUnreadBadge.state()
-// { badgeCount, badgeSupported, badgeError, dock, dots, running, panel, float, history, recent, finished, current, errors, workspaces }
+// { badgeCount, badgeSupported, badgeError, statusError, dock, dots, running, panel, float, history, recent, finished, current, errors, workspaces }
 __dshUnreadBadge.tasks()     // 面板正在用的快照：{ counts, groups, total }
 __dshUnreadBadge.refresh()   // 立刻重算一次
 __dshUnreadBadge.state().recent   // 历史里的 [{ id, at }]，最前面是最近待过的
@@ -159,6 +165,7 @@ __dshUnreadBadge.clearHistory()   // 清空历史
 
 - `badgeSupported: false` 表示当前渲染层没有 `navigator.setAppBadge`（例如网页版没安装成 PWA）——角标不可用，圆点照常。
 - `badgeError` 是最近一次 Dock Promise 写入失败；失败会在下一轮重算重试，成功后清空。
+- `statusError` 记录状态服务读取/订阅失败；同一问题也会显示在「设置 → 通用 → 未读提醒」和任务面板顶部。每个失败阶段只 `console.warn` 一次，随后自动重试（包括重新订阅），恢复后提示清除。
 - `workspaces` 里能看到每个工作区当前的 `{unread, error, running}` 计数。
 
 ## 已知边界
@@ -171,6 +178,8 @@ __dshUnreadBadge.clearHistory()   // 清空历史
 - **悬浮球靠 DOM 记号判断侧栏形态**：`[data-sidebar-scrollport]`（展开）与 `[data-sidebar-toggle]` 量出的竖条宽度。DSH 改侧栏结构时这里要跟着改选择器；判不出来时会当作展开态，悬浮球不出现，其余功能不受影响。
 - **历史是本地记录**：存在 `localStorage`，换浏览器/清缓存会丢；只记会话 id 与「最后待过的时间」，标题永远从宿主实况取。
 - **「刚跑完」这条补记也是本地记录**：存在 `localStorage`（`dsh-unread-badge:finished:v2`），超过 7 天启动时丢弃；清缓存只会丢掉这一层额外的完成态，宿主自己的未读信号照常。访问门槛的证据同样只在本机最近历史与本次运行内保存。
+- **自动完成证据刻意不持久化**：页面刷新后才第一次看到、且已经处于未读基线的自动完成不会回放，以免把 Host 历史误当新完成。因此，一个在首次被插件观测前就已经跑完的任务可能保持隐藏，等下一轮再提醒。
+- **状态传输故障会明确提示**：`statusError` 存在时提醒事实可能不完整，插件不会把读取失败静默当成「没有未读」。恢复会自动进行；如果 DSH 自己的阅读流持续不可用，仍可能需要刷新页面。
 - **相对时间每分钟刷新一次**；会话标题取 `title` → `displayTitle` → 目录名 → 会话 id。
 
 ## 来源与致谢
@@ -179,14 +188,15 @@ __dshUnreadBadge.clearHistory()   // 清空历史
 
 - **dsh-plugin-desktop-notify**（MIT，© chendaleiQ）：Dock 角标走渲染层 `navigator.setAppBadge()` 这条路、以及「未读 = 完成未读 + 失败」的事实模型，是从它这里学到并验证的。
 - **dsh-notify-me**（MIT，© chromoany）：如何安全地从 `uiSession.sessionStatus` / `sessions.list` 读宿主状态、`inject` 的写法，参考了它的实现。
+- **外部 PR #1**（ryanmovie）：参考了 `warnSessionStatusOnce` 与 pending 计数的思路；当前实现按 0.3.2 的访问门槛重新设计，并补上 `readingReady` 基线、本地化可见健康提示与自动恢复。
 
-两者都是 MIT，即便有片段级借鉴也允许使用与再分发；这里按开源习惯在致谢里点名。本插件本身以 **MIT** 发布，见 [`LICENSE`](./LICENSE)。
+上述参考插件都是 MIT，即便有片段级借鉴也允许使用与再分发；这里按开源习惯在致谢里点名。本插件本身以 **MIT** 发布，见 [`LICENSE`](./LICENSE)。
 
 ## 开发
 
 ```sh
 node --check client.js
-node test/smoke.mjs      # 离线冒烟：宿主桩 + 聚合 + 插点 + 角标重试 + 出错回落 + 分组/历史 + 访问门槛 + 基线/AI Hub 反幻影 + 真实完成
+node --test test/smoke.mjs # 离线冒烟：宿主桩 + Dock/pending 去重 + 自动完成 + 反幻影 + 状态故障恢复
 ```
 
 `client.js` 是浏览器可直接加载的模块（`window.__ModuleLoader__.load`），改完刷新页面即生效，没有构建步骤。`index.js` 只是让 bundle 行可解析的空 Host 半边。

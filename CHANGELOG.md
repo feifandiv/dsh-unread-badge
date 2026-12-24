@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 (2026-12-24)
+
+- Scheduled / automatic completions can cross the visit gate only through fresh Host evidence: after the reading stream is ready, an unvisited Session must first be observed with `completionUnread=false`, then become idle, non-pending and non-failed with `completionUnread=true`. The first baseline after startup or reading-stream reconnection is observation-only, so historical unread rows and AI Hub status/timestamp changes do not create phantom completions. There is deliberately no scheduler `origin` whitelist: DSH 0.3.0-rc.5 defines only `subagent | side | rewind`
+- Existing automatic completions present before a renderer reload are not replayed by this narrow exception; a Host restart also resets DSH's in-memory reading records. Unvisited running, pending and failed Sessions stay hidden
+- The Dock badge now counts every Session with any `pendingInteraction != null`, an unread completion, or a failure exactly once. Question, approval, plan-review and custom kinds all count; task-group kind mapping is unchanged, and Workspace `unread` still means completion-unread only
+- Session-status read/subscribe failures now produce one `console.warn` per failure episode, expose `statusError`, and show a localized warning in Settings and the task panel. Reads and subscriptions retry automatically and the warning clears after recovery; rejected Dock writes keep their existing retry behavior
+- Expanded offline regressions for fast and running scheduled completions, historical/reconnect baselines, pending/failure boundaries, restart behavior, every pending kind, per-session de-duplication, Workspace semantics, warning throttling and recovery. Verified against DSH 0.3.0-rc.5 source, where Host reading records change on live `turn/end` and earlier history starts read
+
 ## 0.3.2 (2026-12-22)
 
 - Fixed DSH 0.2.2-rc.2+ integration: load `@deepseek-ai/dsh-client-ui-session-status` in the Client manifest and inject `uiSession.sessionStatus`; restores Host-backed completion unread and all pending-interaction kinds, so the Dock number and the top-priority **Blocked** group work again on 0.3.0-rc.4

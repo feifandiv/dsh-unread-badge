@@ -1,9 +1,9 @@
 /**
- * 未读角标 · client half（0.3.2）
+ * 未读角标 · client half（0.4.0）
  *
  * 同一份事实，五处呈现：
  *
- *   ① Dock 数字角标 —— 未读（完成的回复没打开过）+ 出错 的会话数，用
+ *   ① Dock 数字角标 —— 完成未读、出错或等待你处理的会话数（同一会话只计一次），用
  *      `navigator.setAppBadge()` 写到应用图标上。Electron 44 的 renderer 有
  *      这套 API（blink::NavigatorBadge → Electron BadgeManager → NSDockTile），
  *      宿主进程碰不到 Dock，所以只能在这一层做。
@@ -32,7 +32,12 @@
  *      插件自己补一份，但只对真正访问过的会话：必须实际观测过 running，并有
  *      宿主完成未读，或主视图看过运行且具备新内容/运行中打开证据；纯状态重放不算。
  *      直到你打开/切回它（或它重新跑、报错、消失）才清。只喂给「完成」组，
- *      不混进 Dock 角标的未读计数。
+ *      不直接混进 Dock 角标；Dock 统计完成未读、失败与任意挂起交互。
+ *
+ *      未访问的自动任务只开一条窄例外：阅读基线就绪后，本次运行先观测到
+ *      completionUnread=false，随后在空闲、无 pending、非失败时出现新的 Host
+ *      completionUnread，才把「完成未读」这一种事实放进来。每次 ready 的首份
+ *      基线只建仓；AI Hub 纯状态变化、running / pending / error 本身仍被挡住。
  *
  * 事实来源（全部只读，不自己记账，失败除外）：
  *   - `uiSession.sessionStatus` → Map<id, {running, pendingInteraction, completionUnread}>
@@ -41,6 +46,8 @@
  *   - `remote.$on('api-session/error')` → 失败（宿主不保留失败的未读位，只能事件驱动自己记）
  *
  * 状态优先级：卡住（等你）> 失败 > 运行中 > 完成（未读，或插件记的「刚跑完」）。
+ * 状态服务读取/订阅失败会显示在设置与任务面板，并从调试口的 statusError 读取；
+ * 同一失败阶段只 console.warn 一次，自动重试恢复后清除。
  */
 
 window.__ModuleLoader__.load({
@@ -360,9 +367,9 @@ window.__ModuleLoader__.load({
     // ── 文案 ────────────────────────────────────────────────────────
     const ZH = {
       title: '未读提醒',
-      desc: 'Dock 图标显示未读数字；侧栏底部列出进行中、卡住和刚完成的会话；侧栏收起后左边缘留一个悬浮球；最近待过的 6 个会话留在历史里。',
+      desc: 'Dock 图标显示需要你注意的会话数；侧栏底部列出进行中、卡住和刚完成的会话；侧栏收起后左边缘留一个悬浮球；最近待过的 6 个会话留在历史里。',
       dock: 'Dock 数字角标',
-      dockHint: '完成的回复没打开过、或这一轮出错，都算一个未读。',
+      dockHint: '完成未读、出错或等待你回答、审批等交互的会话，每个只计一次。',
       dots: '工作区提醒点',
       dotsHint: '点在每个工作区标题行右侧，折叠时也可见。',
       running: '也在运行的会话上显示蓝点',
@@ -377,6 +384,7 @@ window.__ModuleLoader__.load({
       legendError: '出错',
       legendRunning: '运行中',
       unsupported: '当前环境不支持 Dock 角标（网页版需安装为 PWA 才生效）。',
+      statusError: '会话状态读取或订阅失败，提醒可能不完整；正在自动重试，恢复后此提示会消失。',
       // 面板
       panelTitle: '任务',
       panelAria: '任务总览',
@@ -406,9 +414,9 @@ window.__ModuleLoader__.load({
 
     const EN = {
       title: 'Unread badge',
-      desc: 'A number on the Dock icon for unopened replies, a task row at the bottom of the sidebar, a floating handle on the left edge once the sidebar collapses, and the last six sessions you visited.',
+      desc: 'A number on the Dock icon for sessions needing your attention, a task row at the bottom of the sidebar, a floating handle on the left edge once the sidebar collapses, and the last six sessions you visited.',
       dock: 'Dock number badge',
-      dockHint: 'An unopened finished reply, or a failed run, counts as one unread.',
+      dockHint: 'Each session with an unread finished reply, a failed run, or any pending interaction counts once.',
       dots: 'Workspace dots',
       dotsHint: 'A dot at the right edge of every Workspace row; visible while collapsed.',
       running: 'Show a blue dot for running sessions',
@@ -423,6 +431,7 @@ window.__ModuleLoader__.load({
       legendError: 'Failed',
       legendRunning: 'Running',
       unsupported: 'This environment cannot write a Dock badge (the web build needs to be installed as a PWA).',
+      statusError: 'Session status could not be read or subscribed; reminders may be incomplete. Retrying automatically; this notice clears after recovery.',
       panelTitle: 'Tasks',
       panelAria: 'Task overview',
       groupBlocked: 'Blocked',
@@ -457,6 +466,12 @@ window.__ModuleLoader__.load({
     const blockedSince = new Map();
     /** sessionId -> 上一次是否确实观测为 running；pending 单独消失不算跑完。 */
     const lastRunning = new Map();
+    /** 未访问会话的上一次 Host 状态，只用于识别 completionUnread=false→true 新跃迁。 */
+    const automaticStatus = new Map();
+    /** 已被上述新跃迁证实的未访问完成未读；Host 清除未读后同步移除。 */
+    const automaticUnread = new Set();
+    /** 每次阅读流重新 ready 的首份基线只建仓，不能把历史未读当成新跃迁。 */
+    let automaticReadingReady = false;
     /** sessionId -> 本轮 running 观测；主视图见证可补宿主隐藏 completionUnread 的情况。 */
     const runEvidence = new Map();
     /** sessionId -> 上一次是不是主视图正在显示，用来抓「从没看过 → 看过」的跃迁 */
@@ -471,6 +486,10 @@ window.__ModuleLoader__.load({
     let refresh = function () {};
     let badgeSupported = false;
     let badgeError = '';
+    let statusError = '';
+    const statusFailures = new Map();
+    const statusWarnings = new Set();
+    let retryStatusSubscription = function () {};
 
     // 任务快照（给侧栏面板的组件用）
     const taskListeners = new Set();
@@ -482,6 +501,7 @@ window.__ModuleLoader__.load({
         counts: { blocked: 0, running: 0, failed: 0, done: 0 },
         groups: [],
         total: 0,
+        statusError: '',
       };
     }
 
@@ -501,6 +521,7 @@ window.__ModuleLoader__.load({
         + (prefs.panel ? '1' : '0')
         + (prefs.float ? '1' : '0')
         + (prefs.history ? '1' : '0')
+        + '#' + next.statusError
         + '#' + Math.floor(Date.now() / 60000);
       if (signature === taskSignature) return;
       taskSignature = signature;
@@ -521,7 +542,7 @@ window.__ModuleLoader__.load({
       return !!summary && summary.origin === 'subagent';
     }
 
-    /** rc.4 的 updatedAt 是毫秒数；保留字符串兼容，非法/缺失一律不当新鲜证据。 */
+    /** DSH 0.3.0-rc.5 的 updatedAt 是毫秒数；保留字符串兼容，非法/缺失一律不当新鲜证据。 */
     function sessionUpdatedAt(summary) {
       if (!summary) return undefined;
       if (typeof summary.updatedAt === 'number' && Number.isFinite(summary.updatedAt) && summary.updatedAt > 0) {
@@ -559,6 +580,35 @@ window.__ModuleLoader__.load({
       return '';
     }
 
+    function errorMessage(error) {
+      return String(error && error.message ? error.message : error);
+    }
+
+    function syncStatusError() {
+      statusError = Array.from(statusFailures.entries())
+        .map(([operation, message]) => operation + ': ' + message)
+        .join('; ');
+    }
+
+    /** 每个失败阶段只警告一次；成功恢复后，下一次失败才重新警告。 */
+    function failSessionStatus(operation, error) {
+      const message = errorMessage(error);
+      statusFailures.set(operation, message);
+      syncStatusError();
+      if (statusWarnings.has(operation)) return;
+      statusWarnings.add(operation);
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[dsh-unread-badge] uiSession.sessionStatus.' + operation
+          + ' failed; reminders may be incomplete; retrying automatically.', error);
+      }
+    }
+
+    function recoverSessionStatus(operation) {
+      statusFailures.delete(operation);
+      statusWarnings.delete(operation);
+      syncStatusError();
+    }
+
     /** 一条会话事实 → 面板上的状态；优先级：卡住 > 失败 > 运行中 > 完成（未读或刚跑完）。 */
     function factState(fact) {
       if (!fact) return '';
@@ -575,7 +625,25 @@ window.__ModuleLoader__.load({
       let statuses;
       let workspaces;
       try { list = ctx.sessions.list.getSnapshot(); } catch (error) { list = undefined; }
-      try { statuses = ctx.uiSession.sessionStatus.getSnapshot(); } catch (error) { statuses = undefined; }
+      try {
+        statuses = ctx.uiSession.sessionStatus.getSnapshot();
+        recoverSessionStatus('getSnapshot');
+      } catch (error) {
+        statuses = undefined;
+        failSessionStatus('getSnapshot', error);
+      }
+      let readingReady = true;
+      try {
+        const readiness = ctx.uiSession.sessionStatus.readingReady;
+        if (readiness && typeof readiness.getSnapshot === 'function') {
+          readingReady = readiness.getSnapshot() === true;
+        }
+      } catch (error) {
+        readingReady = false;
+        failSessionStatus('getSnapshot', error);
+      }
+      const newReadingBaseline = readingReady && !automaticReadingReady;
+      automaticReadingReady = readingReady;
       try { workspaces = ctx.uiWorkspace.workspaces.list.getSnapshot(); } catch (error) { workspaces = undefined; }
 
       const byId = (list && list.byId) || {};
@@ -605,7 +673,7 @@ window.__ModuleLoader__.load({
       const now = Date.now();
       const facts = new Map();
       const tasks = [];
-      let unread = 0;
+      let attention = 0;
 
       for (const sessionId of ids) {
         const summary = byId[sessionId];
@@ -620,21 +688,69 @@ window.__ModuleLoader__.load({
           visitTimes.set(sessionId, now);
         }
         const visited = visitedSessions.has(sessionId) || viewed;
+        let status;
+        try {
+          status = statuses && typeof statuses.get === 'function' ? statuses.get(sessionId) : undefined;
+        } catch (error) {
+          status = undefined;
+          failSessionStatus('getSnapshot', error);
+        }
+
+        const hasHostStatus = !!status && typeof status === 'object';
+        const hostRunning = (hasHostStatus && status.running === true) || summary.running === true;
+        const hostUnread = hasHostStatus && status.completionUnread === true;
+        const hostPending = hasHostStatus && status.pendingInteraction != null;
+        const hostFailed = hasHostStatus && status.completionFailed === true;
+
         if (!visited) {
-          // 状态、未读和错误都不是访问记录。未碰过的会话不上面板、不计 Dock、
-          // 不聚合工作区圆点，也不留下 busy 基线；真正打开后才从当轮开始观测。
+          // 定时任务没有独立 origin。阅读基线就绪后，只认本次看到的
+          // completionUnread=false →「空闲、无 pending、非失败且 unread=true」。
+          // 首份/重连基线只建仓；AI Hub 的 running/updatedAt 或错误事件不能冒充。
+          const previous = automaticStatus.get(sessionId);
+          const newAutomaticCompletion = readingReady && !newReadingBaseline
+            && previous !== undefined && previous.unread === false
+            && hasHostStatus && status.running === false && hostUnread && !hostPending && !hostFailed;
+          if (newAutomaticCompletion) automaticUnread.add(sessionId);
+          if (hasHostStatus && (!hostUnread || hostFailed)) automaticUnread.delete(sessionId);
+          if (hasHostStatus) {
+            automaticStatus.set(sessionId, {
+              running: hostRunning,
+              unread: hostUnread,
+              pending: hostPending,
+            });
+          } else {
+            // 状态读取失败不是「没有未读」，也不保留可跨越故障窗口的旧运行基线。
+            automaticStatus.delete(sessionId);
+          }
+
+          // 一般规则不变：未访问的 running / pending / error 不上面板、不计 Dock、
+          // 不聚合工作区圆点。唯一可放行的事实是刚刚证实的 Host 完成未读。
           if (finished.has(sessionId)) dropFinished(sessionId);
           runEvidence.delete(sessionId);
           runningSince.delete(sessionId);
           blockedSince.delete(sessionId);
           lastRunning.set(sessionId, false);
           lastViewed.set(sessionId, false);
-          facts.set(sessionId, { running: false, unread: false, error: false, kind: '', finished: false });
+          const unread = hostUnread && automaticUnread.has(sessionId);
+          const fact = { running: false, unread, pending: false, error: false, kind: '', finished: false };
+          facts.set(sessionId, fact);
+          if (unread) attention += 1;
+          if (unread) {
+            tasks.push({
+              id: sessionId,
+              title: sessionTitle(summary, sessionId),
+              state: 'done',
+              kind: '',
+              workspace: workspaceNames.get(workspaceOf.get(sessionId) || '') || '',
+              since: undefined,
+              updatedAt,
+            });
+          }
           continue;
         }
 
-        let status;
-        try { status = statuses && typeof statuses.get === 'function' ? statuses.get(sessionId) : undefined; } catch (error) { status = undefined; }
+        automaticStatus.delete(sessionId);
+        automaticUnread.delete(sessionId);
 
         // 新一轮开始跑，上一次的失败就不再算未读。
         if (status && status.running === true && errors.has(sessionId)) errors.delete(sessionId);
@@ -642,6 +758,7 @@ window.__ModuleLoader__.load({
         const fact = {
           running: (status && status.running === true) || summary.running === true,
           unread: (status && status.completionUnread === true) || summary.completed === true,
+          pending: hostPending,
           error: errors.has(sessionId),
           kind: pendingKind(status),
           finished: false,
@@ -683,7 +800,7 @@ window.__ModuleLoader__.load({
         fact.finished = finished.has(sessionId);
 
         facts.set(sessionId, fact);
-        if (fact.unread || fact.error) unread += 1;
+        if (fact.unread || fact.pending || fact.error) attention += 1;
 
         let state = factState(fact);
         if (state === '') {
@@ -736,6 +853,12 @@ window.__ModuleLoader__.load({
           runEvidence.delete(sessionId);
           visitedSessions.delete(sessionId);
           visitTimes.delete(sessionId);
+        }
+        const automaticIds = new Set(Array.from(automaticStatus.keys()).concat(Array.from(automaticUnread)));
+        for (const sessionId of automaticIds) {
+          if (facts.has(sessionId)) continue;
+          automaticStatus.delete(sessionId);
+          automaticUnread.delete(sessionId);
         }
       }
 
@@ -819,7 +942,7 @@ window.__ModuleLoader__.load({
         if (fact.running) bucket.running += 1;
       }
 
-      return { aggregates: next, unread, tasks: buildTasks(tasks, recent) };
+      return { aggregates: next, attention, tasks: buildTasks(tasks, recent) };
     }
 
     function sortTasks(items) {
@@ -854,7 +977,7 @@ window.__ModuleLoader__.load({
       if (prefs.history && historyItems.length > 0) {
         groups.push({ key: 'history', count: historyItems.length, items: historyItems, hidden: 0 });
       }
-      return { counts, groups, total: tasks.length };
+      return { counts, groups, total: tasks.length, statusError };
     }
 
     // ── ① Dock 角标 ────────────────────────────────────────────────
@@ -955,7 +1078,7 @@ window.__ModuleLoader__.load({
         return;
       }
       aggregates = result.aggregates;
-      badgeCount = result.unread;
+      badgeCount = result.attention;
       applyDockBadge(badgeCount);
       publishTasks(result.tasks);
       scheduleDots();
@@ -1070,6 +1193,12 @@ window.__ModuleLoader__.load({
           h('span', { key: 'title', className: 'dshub_panelTitle' }, t('panelTitle')),
           props.compact ? h('span', { key: 'count', className: 'dshub_groupCount' }, String(props.needsYou)) : null,
         ]),
+        tasks.statusError === '' ? null : h('div', {
+          key: 'statusError',
+          className: 'dshub_note',
+          'data-warn': '1',
+          title: tasks.statusError,
+        }, t('statusError')),
         groups.length === 0
           ? h('div', { key: 'empty', className: 'dshub_empty' }, t('empty'))
           : groups.map((group) => {
@@ -1436,6 +1565,7 @@ window.__ModuleLoader__.load({
         : typeof props.translate === 'function' ? props.translate
         : (key) => key;
       const [state, setState] = React.useState(prefs);
+      const tasks = useTasks();
 
       const set = (key) => {
         const next = Object.assign({}, prefs);
@@ -1481,6 +1611,12 @@ window.__ModuleLoader__.load({
           swatch('#3b82f6', 'legendRunning'),
           swatch('#22c55e', 'legendUnread'),
         ]),
+        tasks.statusError === '' ? null : h('div', {
+          className: 'dshub_note',
+          'data-warn': '1',
+          key: 'statusError',
+          title: tasks.statusError,
+        }, t('statusError')),
         badgeSupported ? null : h('div', { className: 'dshub_note', 'data-warn': '1', key: 'note' }, t('unsupported')),
       ]);
     }
@@ -1494,6 +1630,12 @@ window.__ModuleLoader__.load({
         && typeof navigator.setAppBadge === 'function'
         && typeof navigator.clearAppBadge === 'function';
       badgeError = '';
+      statusError = '';
+      statusFailures.clear();
+      statusWarnings.clear();
+      automaticStatus.clear();
+      automaticUnread.clear();
+      automaticReadingReady = false;
       refresh = () => recompute(ctx);
 
       // 样式与 DOM 观察
@@ -1520,15 +1662,32 @@ window.__ModuleLoader__.load({
       // 宿主事实：会话状态 + 会话列表 + 工作区归属
       ctx.effect(() => {
         const disposers = [];
-        try { disposers.push(ctx.uiSession.sessionStatus.subscribe(refresh)); } catch (error) { /* 老宿主没有这个 store */ }
+        let statusSubscribed = false;
+        retryStatusSubscription = () => {
+          if (disposed || statusSubscribed) return;
+          try {
+            const dispose = ctx.uiSession.sessionStatus.subscribe(refresh);
+            statusSubscribed = true;
+            if (typeof dispose === 'function') disposers.push(dispose);
+            recoverSessionStatus('subscribe');
+          } catch (error) {
+            failSessionStatus('subscribe', error);
+          }
+        };
+        retryStatusSubscription();
         try { disposers.push(ctx.sessions.list.subscribe(refresh)); } catch (error) { /* 列表不可订阅时靠下面的定时兜底 */ }
         try {
           const workspaceList = ctx.uiWorkspace && ctx.uiWorkspace.workspaces && ctx.uiWorkspace.workspaces.list;
           if (workspaceList && typeof workspaceList.subscribe === 'function') disposers.push(workspaceList.subscribe(refresh));
         } catch (error) { /* 工作区注册表没有 subscribe 就等状态变化再算 */ }
-        refresh();
+        refresh = () => {
+          retryStatusSubscription();
+          recompute(ctx);
+        };
+        recompute(ctx);
         const timer = window.setInterval(refresh, 2500);
         return () => {
+          retryStatusSubscription = function () {};
           window.clearInterval(timer);
           for (const dispose of disposers) {
             try { dispose(); } catch (error) { /* 已销毁 */ }
@@ -1598,6 +1757,7 @@ window.__ModuleLoader__.load({
           badgeCount,
           badgeSupported,
           badgeError,
+          statusError,
           dock: prefs.dock,
           dots: prefs.dots,
           running: prefs.running,
