@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Unread badge and task radar",
+    "description": "Adds unread and task awareness to DSH: a Dock number badge, a sidebar task overview, coloured workspace dots, a floating handle when the sidebar is collapsed, and the last six visited sessions. Render-layer only; no host changes."
+  }
+}
