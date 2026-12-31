@@ -1,5 +1,5 @@
 /**
- * 未读角标 · client half（0.4.0）
+ * 未读角标 · client half（0.4.2）
  *
  * 同一份事实，五处呈现：
  *
@@ -10,7 +10,7 @@
  *
  *   ② 侧栏底部「任务」面板 —— 注册进 `sidebar.footer.action` 席位（和
  *      「自动化任务」同门）：常驻一行显示 进行中 / 卡住 / 完成 的计数，
- *      点开向上弹出分组列表，点任一行直接进对应会话。
+ *      默认包含同一宿主上已归属工作区的跨端任务。「全部未读」只看宿主未读位。
  *
  *   ③ 工作区提醒点 —— DSH 侧栏没有"工作区标题行"的插槽（只有会话行的
  *      `sidebar.session.row.*` 那一组），所以这里用 DOM 补一层：找到
@@ -22,7 +22,7 @@
  *      面板，不用先把侧栏展开。可以上下拖动，位置记在本地。侧栏收起成
  *      56px 图标条时它会自动让开那条竖条，停在竖条右侧。
  *
- *   ⑤ 历史 —— 自动记下你最近真正打开过的 6 个会话（看 `retainedBy.mainView`，
+ *   ⑤ 本机历史 —— 自动记下你最近真正打开过的 6 个会话（看 `retainedBy.mainView`，
  *      从侧栏点、从历史点、从任何地方跳过去都算），存在本地，刷新不丢。
  *      只显示当前不在「卡住/失败/进行中/完成」里的那几条，避免和上面重复；
  *      点开一条就跳过去并把它从历史移除；每条可以单独移除，也可以一键清空。
@@ -34,7 +34,7 @@
  *      直到你打开/切回它（或它重新跑、报错、消失）才清。只喂给「完成」组，
  *      不直接混进 Dock 角标；Dock 统计完成未读、失败与任意挂起交互。
  *
- *      未访问的自动任务只开一条窄例外：阅读基线就绪后，本次运行先观测到
+ *      Dock 和工作区点对未访问的自动任务只开一条窄例外：阅读基线就绪后，本次运行先观测到
  *      completionUnread=false，随后在空闲、无 pending、非失败时出现新的 Host
  *      completionUnread，才把「完成未读」这一种事实放进来。每次 ready 的首份
  *      基线只建仓；AI Hub 纯状态变化、running / pending / error 本身仍被挡住。
@@ -43,7 +43,7 @@
  *   - `uiSession.sessionStatus` → Map<id, {running, pendingInteraction, completionUnread}>
  *   - `sessions.list`           → 会话行摘要（title / running / updatedAt / retainedBy.mainView / origin）
  *   - `uiWorkspace.workspaces.list` → 工作区 → 会话 id 的归属与工作区名
- *   - `remote.$on('api-session/error')` → 失败（宿主不保留失败的未读位，只能事件驱动自己记）
+ *   - `remote.$on('api-session/error')` → 本机失败补记；跨端失败只看宿主未读结果
  *
  * 状态优先级：卡住（等你）> 失败 > 运行中 > 完成（未读，或插件记的「刚跑完」）。
  * 状态服务读取/订阅失败会显示在设置与任务面板，并从调试口的 statusError 读取；
@@ -300,7 +300,11 @@ window.__ModuleLoader__.load({
         border:1px solid var(--dsw-alias-border-secondary,rgba(127,127,127,.22));border-radius:12px;
         box-shadow:0 12px 32px rgba(0,0,0,.18);box-sizing:border-box}
       .dshub_panelHead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px 8px}
-      .dshub_panelTitle{font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary);font-weight:600;letter-spacing:.02em}
+      .dshub_view{border:0;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;padding:5px 8px;cursor:pointer;font-variant-numeric:tabular-nums}
+      .dshub_view:hover,.dshub_view[aria-pressed="true"]{background:color-mix(in srgb,var(--dsw-alias-label-primary) 8%,transparent);color:var(--dsw-alias-label-primary)}
+      .dshub_view[aria-pressed="true"]{font-weight:600}
+      .dshub_view:focus-visible{outline:2px solid var(--dsw-alias-brand-primary)}
+      .dshub_scope{padding:0 8px 4px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}
       .dshub_group{margin-top:6px}
       .dshub_groupHead{display:flex;align-items:center;gap:6px;padding:4px 8px;font-size:11px;line-height:15px;
         color:var(--dsw-alias-label-tertiary)}
@@ -378,7 +382,7 @@ window.__ModuleLoader__.load({
       panelHint: '在侧栏底部常驻一行：几个在进行、几个卡住、几个完成，点开看明细。',
       float: '侧栏收起时的悬浮球',
       floatHint: '侧栏收起来后，窗口左边缘留一个悬浮入口：不用展开侧栏就能看任务、点回会话，可以上下拖。',
-      history: '历史（最近 6 个会话）',
+      history: '本机历史（最近 6 个会话）',
       historyHint: '自动记下你最近待过的 6 个会话，刷新不丢；点开一条会跳过去并把它从历史移除，也可以单独移除或一键清空。',
       legendUnread: '完成未读',
       legendError: '出错',
@@ -406,7 +410,14 @@ window.__ModuleLoader__.load({
       hours: '{n} 小时',
       days: '{n} 天',
       more: '还有 {n} 条',
-      groupHistory: '历史',
+      groupHistory: '本机历史',
+      allUnread: '全部未读',
+      unreadHint: '同一宿主标记的未读会话，不含仅在本机补记的完成。',
+      overviewHint: '任务来自同一宿主，历史只记录本机访问。',
+      syncing: '正在同步宿主未读状态…',
+      noUnread: '同一宿主暂无未读会话。',
+      ungrouped: '未分组',
+      kindPending: '等待处理',
       clearHistory: '清空',
       clearHint: '清空历史',
       dropHistory: '从历史移除',
@@ -425,7 +436,7 @@ window.__ModuleLoader__.load({
       panelHint: 'A persistent row above Settings: how many are running, blocked or finished, with a click-through list.',
       float: 'Floating entry while the sidebar is collapsed',
       floatHint: 'A small handle on the left edge stays after the sidebar collapses: open the task panel and jump back without expanding it. Drag it up or down.',
-      history: 'History (last 6 sessions)',
+      history: 'History on this device (last 6 sessions)',
       historyHint: 'Automatically remembers the last six sessions you actually visited, persisted across reloads; opening one jumps there and removes it from the list, and you can remove one or clear all.',
       legendUnread: 'Finished, unread',
       legendError: 'Failed',
@@ -452,7 +463,14 @@ window.__ModuleLoader__.load({
       hours: '{n} h',
       days: '{n} d',
       more: '{n} more',
-      groupHistory: 'Recent',
+      groupHistory: 'History on this device',
+      allUnread: 'All unread',
+      unreadHint: 'Unread on this Host. Local “just finished” records alone do not count.',
+      overviewHint: 'Tasks on this Host. History is local to this device.',
+      syncing: 'Syncing unread status with the Host…',
+      noUnread: 'No unread sessions on this Host.',
+      ungrouped: 'Ungrouped',
+      kindPending: 'Waiting for input',
       clearHistory: 'Clear',
       clearHint: 'Clear recent sessions',
       dropHistory: 'Remove from history',
@@ -501,6 +519,7 @@ window.__ModuleLoader__.load({
         counts: { blocked: 0, running: 0, failed: 0, done: 0 },
         groups: [],
         total: 0,
+        allUnread: { groups: [], total: 0, ready: false },
         statusError: '',
       };
     }
@@ -511,18 +530,8 @@ window.__ModuleLoader__.load({
     }
 
     function publishTasks(next) {
-      const ids = [];
-      for (const group of next.groups) {
-        for (const item of group.items) ids.push(item.id + ':' + item.state);
-      }
-      // 每分钟放进签名，相对时间才会自己走；其余变化靠 id/state 触发。
-      // 三个面板开关也进签名：设置里一改，组件要立刻收到一次重渲染。
-      const signature = ids.join('|') + '#'
-        + (prefs.panel ? '1' : '0')
-        + (prefs.float ? '1' : '0')
-        + (prefs.history ? '1' : '0')
-        + '#' + next.statusError
-        + '#' + Math.floor(Date.now() / 60000);
+      // 同一任务可能只改变未读位、标题、工作区或卡住原因；截断后的计数也会变。
+      const signature = JSON.stringify([next, prefs.panel, prefs.float, prefs.history, Math.floor(Date.now() / 60000)]);
       if (signature === taskSignature) return;
       taskSignature = signature;
       taskSnapshot = next;
@@ -673,6 +682,24 @@ window.__ModuleLoader__.load({
       const now = Date.now();
       const facts = new Map();
       const tasks = [];
+      const unreadTasks = [];
+      const listed = list?.phase === 'ready' && Array.isArray(list.ids) && Array.isArray(workspaces?.items);
+      // 只生成面板行，不向访问记录、Dock 或工作区圆点回写跨端状态。
+      function addPanelTask(id, summary, fact, unread, onlyUnread = false) {
+        const state = factState(fact);
+        for (const [key, timer] of [['running', runningSince], ['blocked', blockedSince]]) {
+          if (state !== key) timer.delete(id);
+          else if (!timer.has(id)) timer.set(id, now);
+        }
+        if (!state) return;
+        const task = {
+          id, title: sessionTitle(summary, id), state, kind: fact.kind,
+          workspace: workspaceNames.get(workspaceOf.get(id)) || '',
+          since: blockedSince.get(id) ?? runningSince.get(id), updatedAt: sessionUpdatedAt(summary),
+        };
+        if (!onlyUnread) tasks.push(task);
+        if (unread) unreadTasks.push(task);
+      }
       let attention = 0;
 
       for (const sessionId of ids) {
@@ -701,6 +728,8 @@ window.__ModuleLoader__.load({
         const hostUnread = hasHostStatus && status.completionUnread === true;
         const hostPending = hasHostStatus && status.pendingInteraction != null;
         const hostFailed = hasHostStatus && status.completionFailed === true;
+        const panelEligible = summary.blank !== true && summary.origin !== 'side';
+        const confirmedUnread = listed && readingReady && hostUnread && panelEligible;
 
         if (!visited) {
           // 定时任务没有独立 origin。阅读基线就绪后，只认本次看到的
@@ -715,7 +744,7 @@ window.__ModuleLoader__.load({
           if (hasHostStatus) {
             automaticStatus.set(sessionId, {
               running: hostRunning,
-              unread: hostUnread,
+              unread: status.completionUnread,
               pending: hostPending,
             });
           } else {
@@ -723,29 +752,31 @@ window.__ModuleLoader__.load({
             automaticStatus.delete(sessionId);
           }
 
-          // 一般规则不变：未访问的 running / pending / error 不上面板、不计 Dock、
-          // 不聚合工作区圆点。唯一可放行的事实是刚刚证实的 Host 完成未读。
+          // 提醒仍沿用原门槛；不要把跨端存在等同于本机访问。
           if (finished.has(sessionId)) dropFinished(sessionId);
           runEvidence.delete(sessionId);
-          runningSince.delete(sessionId);
-          blockedSince.delete(sessionId);
           lastRunning.set(sessionId, false);
           lastViewed.set(sessionId, false);
           const unread = hostUnread && automaticUnread.has(sessionId);
           const fact = { running: false, unread, pending: false, error: false, kind: '', finished: false };
           facts.set(sessionId, fact);
           if (unread) attention += 1;
-          if (unread) {
-            tasks.push({
-              id: sessionId,
-              title: sessionTitle(summary, sessionId),
-              state: 'done',
-              kind: '',
-              workspace: workspaceNames.get(workspaceOf.get(sessionId) || '') || '',
-              since: undefined,
-              updatedAt,
-            });
+          // 允许首次连接时直接显示已归属工作区的宿主状态。无归属的旧行
+          // 不自动放行；明确非空的未分组会话仅在主动查看「全部未读」时出现。
+          if (!panelEligible) {
+            runningSince.delete(sessionId);
+            blockedSince.delete(sessionId);
+            continue;
           }
+          const shared = listed && hasHostStatus && !!workspaceOf.get(sessionId);
+          const explicitOnly = !shared && !unread && confirmedUnread && summary.blank === false;
+          const panel = shared || explicitOnly ? {
+            running: status.running === true,
+            kind: pendingKind(status) || (hostPending ? 'pending' : ''),
+            error: confirmedUnread && hostFailed && status.running !== true,
+            unread: confirmedUnread,
+          } : { ...fact, unread: unread && confirmedUnread };
+          addPanelTask(sessionId, summary, panel, confirmedUnread, explicitOnly);
           continue;
         }
 
@@ -789,9 +820,9 @@ window.__ModuleLoader__.load({
           // 清除只看跃迁和事件，不看"当前处于查看态"：正看着它跑完的会话，
           // 要等你离开再回来才清。
           if (lastViewed.get(sessionId) === false && viewed) dropFinished(sessionId);
-          else if (busy || fact.error) dropFinished(sessionId);
+          else if (busy || fact.error || hostFailed) dropFinished(sessionId);
         }
-        if (wasRunning && !busy && !fact.error && evidence !== undefined && completionEvidence) {
+        if (wasRunning && !busy && !fact.error && !hostFailed && evidence !== undefined && completionEvidence) {
           markFinished(sessionId, now);
         }
         if (!fact.running && wasRunning) runEvidence.delete(sessionId);
@@ -802,37 +833,8 @@ window.__ModuleLoader__.load({
         facts.set(sessionId, fact);
         if (fact.unread || fact.pending || fact.error) attention += 1;
 
-        let state = factState(fact);
-        if (state === '') {
-          runningSince.delete(sessionId);
-          blockedSince.delete(sessionId);
-          continue;
-        }
-
-        if (state === 'running') {
-          if (!runningSince.has(sessionId)) runningSince.set(sessionId, now);
-          blockedSince.delete(sessionId);
-        } else if (state === 'blocked') {
-          if (!blockedSince.has(sessionId)) blockedSince.set(sessionId, now);
-          runningSince.delete(sessionId);
-        } else {
-          runningSince.delete(sessionId);
-          blockedSince.delete(sessionId);
-        }
-
-        const since = state === 'blocked' ? blockedSince.get(sessionId)
-          : state === 'running' ? runningSince.get(sessionId)
-          : undefined;
-
-        tasks.push({
-          id: sessionId,
-          title: sessionTitle(summary, sessionId),
-          state,
-          kind: fact.kind,
-          workspace: workspaceNames.get(workspaceOf.get(sessionId) || '') || '',
-          since,
-          updatedAt,
-        });
+        const panel = confirmedUnread && hostFailed && !fact.running ? { ...fact, error: true } : fact;
+        addPanelTask(sessionId, summary, panel, confirmedUnread);
       }
 
       // 已经消失的会话，清掉计时
@@ -942,7 +944,11 @@ window.__ModuleLoader__.load({
         if (fact.running) bucket.running += 1;
       }
 
-      return { aggregates: next, attention, tasks: buildTasks(tasks, recent) };
+      const overview = buildTasks(tasks, recent);
+      // 先按宿主未读过滤，再分组；不能只从总览的前 30 条里筛选。
+      const allUnread = buildTasks(unreadTasks, [], Infinity);
+      overview.allUnread = { groups: allUnread.groups, total: allUnread.total, ready: readingReady && listed && !!statuses };
+      return { aggregates: next, attention, tasks: overview };
     }
 
     function sortTasks(items) {
@@ -953,7 +959,7 @@ window.__ModuleLoader__.load({
       });
     }
 
-    function buildTasks(tasks, recent) {
+    function buildTasks(tasks, recent, limit = PANEL_LIMIT) {
       const groups = [];
       const defs = [
         { key: 'blocked', states: ['blocked'] },
@@ -969,8 +975,8 @@ window.__ModuleLoader__.load({
         groups.push({
           key: def.key,
           count: items.length,
-          items: items.slice(0, PANEL_LIMIT),
-          hidden: Math.max(0, items.length - PANEL_LIMIT),
+          items: items.slice(0, limit),
+          hidden: Math.max(0, items.length - limit),
         });
       }
       const historyItems = Array.isArray(recent) ? recent.slice(0, HISTORY_LIMIT) : [];
@@ -1124,8 +1130,9 @@ window.__ModuleLoader__.load({
         if (task.kind === 'approval') parts.push(t('kindApproval'));
         else if (task.kind === 'plan-review') parts.push(t('kindPlan'));
         else if (task.kind === 'question') parts.push(t('kindQuestion'));
+        else parts.push(t('kindPending'));
       }
-      if (task.workspace) parts.push(task.workspace);
+      parts.push(task.workspace || t('ungrouped'));
       return parts.join(' · ');
     }
 
@@ -1187,12 +1194,18 @@ window.__ModuleLoader__.load({
     function TaskList(props) {
       const t = props.t;
       const tasks = props.tasks;
-      const groups = tasks.groups;
+      const [unreadOnly, setUnreadOnly] = React.useState(false);
+      const groups = unreadOnly ? tasks.allUnread.groups : tasks.groups;
+      const syncing = !tasks.allUnread.ready;
       return [
-        h('div', { key: 'head', className: 'dshub_panelHead' }, [
-          h('span', { key: 'title', className: 'dshub_panelTitle' }, t('panelTitle')),
-          props.compact ? h('span', { key: 'count', className: 'dshub_groupCount' }, String(props.needsYou)) : null,
+        h('div', { key: 'head', className: 'dshub_panelHead', role: 'group', 'aria-label': t('panelAria') }, [
+          h('button', { key: 'tasks', type: 'button', className: 'dshub_view',
+            'aria-pressed': !unreadOnly, onClick: () => setUnreadOnly(false) }, t('panelAria')),
+          h('button', { key: 'unread', type: 'button', className: 'dshub_view',
+            'aria-pressed': unreadOnly, onClick: () => setUnreadOnly(true) },
+          t('allUnread') + (tasks.allUnread.ready ? ' ' + tasks.allUnread.total : ' …')),
         ]),
+        h('div', { key: 'scope', className: 'dshub_scope' }, t(unreadOnly ? 'unreadHint' : 'overviewHint')),
         tasks.statusError === '' ? null : h('div', {
           key: 'statusError',
           className: 'dshub_note',
@@ -1200,7 +1213,7 @@ window.__ModuleLoader__.load({
           title: tasks.statusError,
         }, t('statusError')),
         groups.length === 0
-          ? h('div', { key: 'empty', className: 'dshub_empty' }, t('empty'))
+          ? h('div', { key: 'empty', className: 'dshub_empty' }, t(syncing ? 'syncing' : unreadOnly ? 'noUnread' : 'empty'))
           : groups.map((group) => {
               const label = group.key === 'history'
                 ? t('groupHistory')
@@ -1333,11 +1346,9 @@ window.__ModuleLoader__.load({
           },
           role: 'dialog',
           'aria-label': t('panelAria'),
-        }, TaskList({
+        }, h(TaskList, {
           t: t,
           tasks: tasks,
-          needsYou: needsYou,
-          compact: !wide,
           onOpen: openSession,
           onOpenRecent: (sessionId) => openRecentSession(sessionId, () => setOpen(false), props.openSession),
           onDropHistory: dropHistory,
@@ -1505,11 +1516,9 @@ window.__ModuleLoader__.load({
           style: { left: (left + 38) + 'px', top: panelTop + 'px', width: panelWidth + 'px' },
           role: 'dialog',
           'aria-label': t('panelAria'),
-        }, TaskList({
+        }, h(TaskList, {
           t: t,
           tasks: tasks,
-          needsYou: needsYou,
-          compact: false,
           onOpen: openSession,
           onOpenRecent: (sessionId) => openRecentSession(sessionId, () => setOpen(false), props.openSession),
           onDropHistory: dropHistory,
@@ -1675,6 +1684,10 @@ window.__ModuleLoader__.load({
           }
         };
         retryStatusSubscription();
+        try {
+          const ready = ctx.uiSession.sessionStatus.readingReady;
+          if (typeof ready?.subscribe === 'function') disposers.push(ready.subscribe(refresh));
+        } catch { /* 旧版靠状态通知和定时兜底 */ }
         try { disposers.push(ctx.sessions.list.subscribe(refresh)); } catch (error) { /* 列表不可订阅时靠下面的定时兜底 */ }
         try {
           const workspaceList = ctx.uiWorkspace && ctx.uiWorkspace.workspaces && ctx.uiWorkspace.workspaces.list;

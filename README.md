@@ -6,7 +6,7 @@ English · [中文](./README.zh.md)
 
 Adds the two things DeepSeek Harness does not answer on its own: **what is unread** and **where the work is**. A **Dock number badge**, a **task overview at the sidebar foot** (running / blocked / done, click through to the session), a **coloured dot on every Workspace row**, a **floating handle on the left edge while the sidebar is collapsed**, and **the last six sessions you visited**.
 
-> Pure renderer-side patch: no Host route, no disk writes, no new data source. Every fact comes from the host's own `sessionStatus` / `sessions.list` / `workspaces.list`.
+> Renderer-only, with no new Host routes or databases. Shared tasks come from `sessionStatus`, `sessions.list` and `workspaces.list`. History, completion supplements and preferences stay in browser storage.
 
 ![Unread badge and task overview: Dock count, sidebar task row, workspace dots, collapsed-edge handle](https://raw.githubusercontent.com/feifandiv/dsh-unread-badge/main/docs/preview.png)
 
@@ -34,13 +34,19 @@ Colour priority (one row shows only the highest-priority dot):
 | 🟢 Green | The group has a reply that **finished and has not been opened since** |
 | 🔵 Blue (breathing) | A session in the group is **running** (can be turned off in Settings) |
 
-"Already seen" reuses the host's own verdict: the session is showing in the main view (`retainedBy.mainView > 0`) or the host cleared `completionUnread`. Failures have no native unread slot, so the plugin tracks them itself and clears on open; starting a new run in the same session also clears the previous failure mark.
+Unread follows the Host's `completionUnread`. The plugin also remembers local error events until the session opens or a new run starts.
 
-**Reminders normally have a visit gate.** Only sessions in the local recent history or actually opened during this plugin runtime can enter blocked / failed / running / done, the Dock count, or Workspace aggregates. Running, pending interactions and error events from a never-visited session do not surface it on their own. The current main view is marked visited before state evaluation, so work you are watching is unaffected.
+**The task panel and reminders are separate.** From 0.4.2, connect a phone and computer to the same running DSH Host and open Tasks in the sidebar or floating handle:
+
+- **Task overview** groups sessions confirmed by the Host list, workspace membership and current status. Blocked, failed, running and completed-unread work can appear on first connection without a local visit. A timestamp, stale error event or busy-to-idle change alone cannot create unread work.
+- **All unread** uses the synchronized Host unread flag, including manual marks, unread failures and explicitly nonblank ungrouped sessions. Running, waiting or a local “just finished” record alone does not qualify. Acknowledging a reminder elsewhere removes it from this view.
+- **History on this device** contains the last six sessions actually opened in this browser. Viewing the list does not create visits, and clearing history does not acknowledge unread sessions.
+
+**Dock and workspace dots** retain their local visit gate and the automatic completion exception below. Seeing a new cross-device row does not by itself increase the badge or add a green dot. Counts can therefore differ.
 
 There is one narrow exception for scheduled and other automatic work, because DSH 0.3.0-rc.5 has no scheduler `origin` (`SessionOrigin` is only `subagent | side | rewind`). Once the Host reading stream is ready, an unvisited Session must first be observed with `completionUnread=false`, then become idle, non-pending and non-failed with `completionUnread=true`. Only that fresh Host completion-unread fact is released into Done, the Dock count and Workspace unread. The first snapshot after startup or a reading-stream reconnection only establishes a baseline, so historical unread rows and AI Hub status changes cannot create a phantom. `updatedAt` is never sufficient evidence.
 
-This evidence is deliberately memory-only. An automatic completion already present before a renderer reload is treated as an existing baseline and stays hidden rather than risking a historical replay; the next fresh completion can still surface. Restarting the Host itself clears DSH's in-memory reading records, so pre-restart outcomes do not survive there either. Unvisited running, pending and failed Sessions remain hidden in every case.
+This evidence is memory-only. Reloading or reconnecting does not replay existing unread records as fresh alerts, but the task panel can still show confirmed Host reminders. Restarting the Host itself clears DSH's in-memory reading records.
 
 The host clears `completionUnread` for the session the main view is showing, so a run that finishes *while you are watching it* would otherwise lose its Done state and fall straight into history. The plugin therefore keeps its own "just finished" record, but no longer treats busy→idle alone as proof: it must observe `running`; outside the main view the Host's `completionUnread` confirms completion. A main-view supplement additionally requires that the run was actually seen, plus either a post-visit prompt timestamp or continuous evidence that the session was already running when opened. In DSH 0.3.0-rc.5 `updatedAt` is a millisecond number, `max(createdAt, lastPromptAt)`; an AI Hub prompt advances it too, so it is **not** independent completion evidence outside the main view.
 
@@ -59,7 +65,7 @@ A persistent row at the very bottom of the sidebar (above Settings), sharing the
 Clicking it opens a 320 px popover upwards with four priority-ordered groups:
 
 ```
-Tasks
+Task overview                         All unread 3
   Blocked 1
     ◐ Fix expired login       waiting for approval · dsh-unread-badge   3 min
   Running 2
@@ -67,24 +73,24 @@ Tasks
     ● Proofread transcript    copy project                            4 min
   Done 3
     ✓ Generate weekly report  daily                                    8 min
-  Recent                                        Clear
+  History on this device                         Clear
     ○ Weekly report read      daily                                   just now
 ```
 
 | Group | Rule | Colour |
 | --- | --- | --- |
 | **Blocked** | `pendingInteraction`: approval / plan review / question all count | Amber |
-| **Failed** | The run errored (`api-session/error`); cleared when opened | Red |
+| **Failed** | A local error event or an unread failure confirmed by the Host (`completionFailed`) | Red |
 | **Running** | Running and not waiting for you | Blue (breathing) |
 | **Done** | Finished and **not opened since** (`completionUnread`, or the plugin's own "just finished" record); moves to Recent after you open it | Green |
-| **Recent** | The last six sessions you actually visited; only those not already in the four groups above | Neutral hollow ring |
+| **History on this device** | The last six sessions you actually visited; only those not already in the four groups above | Neutral hollow ring |
 
 - Click any row → `uiWorkspace.openSession(id)` opens that session and the popover closes; click outside or press `Esc` to close.
 - Each row shows: status dot, session title (ellipsised), blocked reason and workspace name, relative time (how long it has run / waited).
-- Custom pending kinds also count in the Dock badge, but do not change the existing task-group kind mapping. Pending never increments Workspace `unread`; that field remains completion-unread only.
+- Custom pending kinds keep their existing mapping for visited sessions. A new shared session with an unknown pending kind shows “Waiting for input”. Pending alone never increments Workspace `unread`.
 - **Recent**: clicking a row jumps to that session **and removes it from history**; the `×` is always visible and removes just that entry; "Clear" in the group header empties all of them. Removing or clearing does not immediately write the current session back — recording resumes once you switch to another session.
 - When the sidebar is a 56 px icon rail, only the icon and the "needs you" count remain (blocked + failed + done).
-- Each group lists at most 30 rows; the rest show "N more".
+- Overview shows up to 30 rows per group; All unread includes all qualifying sessions.
 
 ## Floating handle while the sidebar is collapsed
 
@@ -131,7 +137,7 @@ From npm:
 dsh plugin --profile <profile> add @fanfan4589/dsh-unread-badge
 ```
 
-Or in the DSH desktop app: **Plugins** → add a plugin → point it at the checkout directory (for example `/absolute/path/to/dsh-unread-badge`), then refresh the window once. For the 0.3.2 upgrade, **fully quit and reopen DSH** because the Client manifest adds the status-service dependency; HMR alone is not enough. Upgrading from 0.3.2 to 0.4.0 adds no new manifest dependency, so reinstall/update the local bundle and refresh the window (**⌘R**); a full DSH restart is not required by this release.
+Or use **Plugins** → Add plugin in the desktop app with the absolute checkout directory. Refresh the window after upgrading from 0.4.1 to 0.4.2. For upgrades from before 0.3.2, fully quit and reopen DSH to load the status service.
 
 Uninstall through Plugin Manager; preferences and history stay in `localStorage`.
 
@@ -155,7 +161,7 @@ In the DevTools console (⌘⌥I):
 ```js
 __dshUnreadBadge.state()
 // { badgeCount, badgeSupported, badgeError, statusError, dock, dots, running, panel, float, history, recent, finished, current, errors, workspaces }
-__dshUnreadBadge.tasks()     // the snapshot the panel uses: { counts, groups, total }
+__dshUnreadBadge.tasks()     // panel snapshot: { counts, groups, total, allUnread, statusError }
 __dshUnreadBadge.refresh()   // recompute immediately
 __dshUnreadBadge.state().recent   // history entries [{ id, at }], newest first
 __dshUnreadBadge.state().finished // plugin-recorded "just finished" entries [{ id, at }]
@@ -179,7 +185,7 @@ __dshUnreadBadge.clearHistory()   // clear history
 - **The floating handle infers the sidebar shape from DOM markers**: `[data-sidebar-scrollport]` (expanded) and the rail width measured from `[data-sidebar-toggle]`. A DSH sidebar restructure means updating those selectors; when detection fails it falls back to "expanded", so the handle stays hidden and nothing else breaks.
 - **History is local**: it lives in `localStorage`, so another browser or a cache wipe loses it; only the session id and "last visited" time are stored, and titles always come from the live host.
 - **The extra Done state is local too**: the plugin's "just finished" record lives in `localStorage` (`dsh-unread-badge:finished:v2`) and is pruned after 7 days; a cache wipe only loses that extra Done state, the host's own unread signal still works. Visit-gate evidence is likewise limited to local recent history and the current plugin runtime.
-- **Automatic completion evidence is intentionally not persisted**: a completion first seen as an existing unread baseline after a renderer reload is not replayed. This avoids confusing Host history with a fresh completion; a task that ran and finished entirely before its first observation can therefore remain hidden until a later run.
+- **Cross-device scope**: targets official DSH clients sharing a running Host and relies on its session, workspace and reading data. A completion already acknowledged on the phone will not be marked unread again. Separate Hosts do not sync, and not every third-party mobile client is supported.
 - **Status transport failures are explicit**: while `statusError` is present, reminder facts may be incomplete; the plugin does not claim that an unread status read failure means “no unread”. Recovery is automatic, but DSH may require a page reload if its own reading stream stays unavailable.
 - **Relative times refresh once a minute**; session titles resolve `title` → `displayTitle` → directory name → session id.
 

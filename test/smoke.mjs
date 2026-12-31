@@ -343,6 +343,7 @@ flushRaf();
 const finishedSnap = window.__dshUnreadBadge.tasks();
 const finishedGroup = finishedSnap.groups.find((group) => group.key === 'done');
 assert(finishedSnap.counts.done === 1 && finishedGroup.items[0].id === 's5', '跑完（unread=false）→ 进完成组');
+assert(finishedSnap.allUnread.total === 0, '本机刚跑完补记不算宿主未读');
 assert(window.__dshUnreadBadge.state().badgeCount === 0, '「刚跑完」不混进 Dock 角标');
 assert((window.localStorage.getItem('dsh-unread-badge:finished:v2') || '').includes('s5'), '「刚跑完」落盘');
 
@@ -689,6 +690,89 @@ restartedMod.apply(ctx);
 assert(window.__dshUnreadBadge.state().badgeCount === 0
   && window.__dshUnreadBadge.tasks().total === 0,
   '新插件运行不回放重启前已存在的未访问自动完成');
+
+// ── 0.4.2：桌面端冷启动，只有同一宿主的列表、工作区和阅读状态，没有本机访问 ──
+{
+  const phone = (id, fields = {}) => ({ id, title: id, blank: false, running: false, retainedBy: {}, ...fields });
+  const rows = [phone('done'), phone('busy'), phone('wait'), phone('failed'), phone('stray'),
+    phone('blank', { blank: true }), phone('sub', { origin: 'subagent' }), phone('side', { origin: 'side' }),
+    phone('archived'), phone('orphan', { blank: undefined }), phone('hub', { running: true, updatedAt: Date.now(), completed: true }),
+    phone('no-status', { running: true, completed: true })];
+  const summaries = items => ({ phase: 'ready', ids: items.map(r => r.id), byId: Object.fromEntries(items.map(r => [r.id, r])) });
+  const directory = store(summaries(rows));
+  const membership = ids => ({ phase: 'ready', archivedSessionIds: ['archived'],
+    items: [{ workspaceId: 'shared', title: 'Shared', sessionIds: ids }] });
+  const spaces = store(membership([]));
+  const unread = { running: false, completionUnread: true };
+  const table = new Map(rows.map(r => [r.id, unread]));
+  table.delete('no-status');
+  table.set('hub', { running: false, completionUnread: false });
+  table.set('busy', { running: true, completionUnread: false });
+  table.set('wait', { running: true, pendingInteraction: { kind: 'approval' }, completionUnread: false });
+  table.set('failed', { ...unread, completionFailed: true });
+  table.set('outside-list', unread);
+  const shared = store(table);
+  shared.readingReady = store(false);
+  const disposers = [];
+  const client = loaded.factory(name => name === 'react' ? React : {});
+  client.apply({ ...ctx, sessions: { list: directory }, uiSession: { sessionStatus: shared },
+    uiWorkspace: { workspaces: { list: spaces } },
+    effect(fn) { const off = fn(); disposers.push(off); return off; } });
+  const badge = window.__dshUnreadBadge;
+  const group = key => badge.tasks().groups.find(g => g.key === key)?.items || [];
+  const all = () => badge.tasks().allUnread.groups.flatMap(g => g.items.map(item => item.id)).sort().join(',');
+  assert(!badge.tasks().allUnread.ready && all() === '', '阅读流未就绪不回放旧未读');
+  shared.readingReady.update(true);
+  assert(badge.tasks().total === 0 && all() === 'done,failed,stray', '无工作区先不静默提醒；全部未读只纳入明确非空的宿主行');
+  const members = rows.map(r => r.id).filter(id => !['stray', 'orphan'].includes(id));
+  spaces.update(membership(members));
+  assert(group('done')[0]?.id === 'done' && group('done')[0]?.workspace === 'Shared', '首次工作区归属补齐即可看到手机端完成，无需本机打开');
+  assert(group('running')[0]?.id === 'busy' && group('blocked')[0]?.id === 'wait' && group('failed')[0]?.id === 'failed',
+    '同宿主运行、待处理、失败各归其组，待处理优先');
+  assert(badge.tasks().total === 4 && all() === 'done,failed,stray', '排除归档、子代理、侧会话、空白、无状态、残留摘要和孤立状态');
+  assert(badge.state().badgeCount === 0 && badge.state().workspaces.every(w => !w.unread && !w.running && !w.error),
+    '跨端首份快照不扩大 Dock 与工作区点口径');
+  assert(!badge.state().recent.length && !badge.state().finished.length, '跨端快照不伪造本机历史或刚跑完记录');
+  table.set('wait', { ...unread, pendingInteraction: { kind: 'question' } });
+  shared.update(new Map(table));
+  assert(group('blocked')[0]?.kind === 'question' && all() === 'done,failed,stray,wait', '同组原因和未读位变化即时更新，单会话只出现一次');
+  table.set('done', { running: false, completionUnread: false });
+  table.set('failed', { running: false, completionUnread: false });
+  shared.update(new Map(table));
+  assert(!group('done').length && !group('failed').length && all() === 'stray,wait', '他端已读同步移除完成和失败');
+  shared.readingReady.update(false);
+  assert(!badge.tasks().allUnread.ready && all() === '' && group('running').length === 1, '重连期间不声称未读已同步，运行状态独立');
+  shared.readingReady.update(true);
+  assert(all() === 'stray,wait' && badge.state().badgeCount === 0, '重连后恢复真实未读，不把基线当作新增提醒');
+  table.set('busy', unread);
+  shared.update(new Map(table));
+  assert(group('done')[0]?.id === 'busy' && badge.state().badgeCount === 1 &&
+    badge.state().workspaces.find(w => w.key === 'shared').unread === 1, '运行转为新完成时和旧版提醒去重，绿点仍只计新完成未读');
+  directory.update(summaries(rows.filter(r => r.id !== 'busy')));
+  assert(!group('done').length && badge.state().badgeCount === 0, '宿主删除会话后同步清理');
+  const many = Array.from({ length: 32 }, (_, i) => phone('many-' + i));
+  directory.update(summaries(many));
+  spaces.update(membership(many.map(r => r.id)));
+  shared.update(new Map(many.map(r => [r.id, unread])));
+  assert(group('done').length === 30 && badge.tasks().allUnread.groups[0].items.length === 32, '全部未读不被总览前 30 项截断');
+  directory.update(summaries(many.slice(0, 31)));
+  assert(badge.tasks().counts.done === 31 && badge.tasks().allUnread.total === 31, '首屏不变时总数仍刷新');
+  directory.update(summaries(rows.filter(r => ['blank', 'side', 'orphan'].includes(r.id))));
+  shared.update(new Map([['blank', { running: false, completionUnread: false }],
+    ['side', { running: false, completionUnread: false }], ['orphan', { running: false }]]));
+  shared.update(new Map([['blank', unread], ['side', unread], ['orphan', unread]]));
+  assert(badge.tasks().total === 0 && all() === '', '自动完成不放回空白或侧会话；缺失未读位不算已读基线');
+  const watched = phone('watched', { retainedBy: { mainView: 1 } });
+  directory.update(summaries([watched]));
+  directory.update(summaries([phone('watched')]));
+  shared.update(new Map([['watched', { running: true, completionUnread: false }]]));
+  shared.update(new Map([['watched', { ...unread, completionFailed: true }]]));
+  assert(group('failed')[0]?.id === 'watched' && !badge.state().finished.length, '宿主失败不能补记为刚跑完');
+  shared.update(new Map([['watched', { running: false, completionUnread: false }]]));
+  assert(badge.tasks().total === 0 && group('history')[0]?.id === 'watched', '失败在他端读掉后不冒出虚假完成，本机访问仍在');
+  for (const dispose of disposers.reverse()) if (typeof dispose === 'function') dispose();
+  flushRaf();
+}
 
 // ── 0.4.0 C：状态读取/订阅失败可见、限频、自动重试并恢复 ────────────
 assert(warnings.length === 0, '正常读取和订阅时没有状态服务告警');

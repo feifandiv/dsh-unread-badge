@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.2 (2026-12-31)
+
+- Show Host-confirmed tasks from other clients of the same Host in the sidebar and floating panel, including completions already unread when the desktop connects. No local visit required for workspace sessions. See [issue #2](https://github.com/feifandiv/dsh-unread-badge/issues/2).
+- Separate **All unread** from **History on this device**. Keep local history and synthetic completions local, preserve the Dock and workspace dot gates, and avoid replaying unknown remnants or mistaking a failed turn for a successful finish.
+- Refresh titles, pending reasons, membership and unread counts independently of visible row IDs. Cross-device behavior depends on shared DSH status, not a mobile-specific integration.
+
+## 0.4.1 (2026-12-31)
+
+- Added localized display metadata and icon exports.
+
 ## 0.4.0 (2026-12-24)
 
 - Scheduled / automatic completions can cross the visit gate only through fresh Host evidence: after the reading stream is ready, an unvisited Session must first be observed with `completionUnread=false`, then become idle, non-pending and non-failed with `completionUnread=true`. The first baseline after startup or reading-stream reconnection is observation-only, so historical unread rows and AI Hub status/timestamp changes do not create phantom completions. There is deliberately no scheduler `origin` whitelist: DSH 0.3.0-rc.5 defines only `subagent | side | rewind`
